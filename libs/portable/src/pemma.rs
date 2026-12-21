@@ -117,9 +117,13 @@ mod win {
         let mut files = Vec::new();
         walk_files(&dir, &mut files).map_err(|e| format!("cannot list {}: {}", dir.display(), e))?;
         for file in &files {
+            // Written just now by this process, which may be an elevated administrator whose files
+            // belong to that one account: they are made Administrators'. Then each is checked.
+            install::make_owned_by_administrators(file)
+                .map_err(|e| format!("cannot set the owner of {}: {}", file.display(), e))?;
             install::check_install_file(file)?;
         }
-        let exe = dir.join(&reader.exe);
+        let exe = dir.join(reader.exe.trim_start_matches("./").trim_start_matches(".\\"));
         if !exe.is_file() {
             return Err(format!("{} was not unpacked", exe.display()));
         }

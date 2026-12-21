@@ -425,6 +425,43 @@ pub(crate) mod win {
         Ok(())
     }
 
+    /// Makes Administrators the owner of `path`. For a file this program has just written into a
+    /// folder it made: the process that writes it may be an elevated administrator whose files are
+    /// owned by that one account, and a file owned by a person is not one we trust to run.
+    pub(crate) fn set_owner_administrators(path: &Path) -> std::io::Result<()> {
+        use std::os::windows::ffi::OsStrExt;
+        use winapi::um::aclapi::SetNamedSecurityInfoW;
+        let mut sid = [0u8; MAX_SID];
+        let mut len = MAX_SID as DWORD;
+        let made = unsafe {
+            CreateWellKnownSid(
+                WIN_BUILTIN_ADMINISTRATORS_SID as _,
+                null_mut(),
+                sid.as_mut_ptr() as PSID,
+                &mut len,
+            )
+        };
+        if made == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let status = unsafe {
+            SetNamedSecurityInfoW(
+                wide.as_mut_ptr(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                sid.as_mut_ptr() as PSID,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+            )
+        };
+        if status != 0 {
+            return Err(std::io::Error::from_raw_os_error(status as i32));
+        }
+        Ok(())
+    }
+
     /// Whether this process runs as LocalSystem.
     pub(crate) fn current_process_is_system() -> bool {
         use winapi::um::handleapi::CloseHandle;

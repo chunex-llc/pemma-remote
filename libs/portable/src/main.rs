@@ -349,7 +349,7 @@ fn privileged_run(reader: BinaryReader, args: Vec<String>) -> Result<(), String>
         Ok(dir) => dir,
         Err(why) => return fail(format!("refusing to run: {}", why)),
     };
-    let exe = dir.join(&reader.exe);
+    let exe = dir.join(reader.exe.trim_start_matches("./").trim_start_matches(".\\"));
     if args.first().map(String::as_str) == Some("--install-service") {
         if let Err(why) = pemma::install_service(&exe) {
             return fail(why);

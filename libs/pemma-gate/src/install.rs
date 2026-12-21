@@ -44,6 +44,12 @@ pub fn is_in_install_root(dir: &Path) -> bool {
     }
 }
 
+/// Makes Administrators the owner of a file this program just wrote into a folder it made.
+#[cfg(windows)]
+pub fn make_owned_by_administrators(path: &Path) -> std::io::Result<()> {
+    owner::win::set_owner_administrators(path)
+}
+
 /// Whether this process runs as LocalSystem (the service, or something it started).
 #[cfg(windows)]
 pub fn running_as_system() -> bool {
@@ -126,6 +132,8 @@ mod tests {
         assert!(result.is_ok(), "{:?}", result);
         let file = app.join("a.dll");
         std::fs::write(&file, b"x").unwrap();
+        // A file the process writes belongs to whoever runs it; the unpacker makes it ours.
+        make_owned_by_administrators(&file).unwrap();
         let result = check_install_file(&file);
         assert!(result.is_ok(), "{:?}", result);
         assert!(create_protected_dir(&app).is_err(), "an existing folder is never adopted");
