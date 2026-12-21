@@ -188,7 +188,9 @@ impl Gate {
         let _claim = self.claim.lock().await;
         let path = self.path.clone();
         let trust = self.trust;
-        let session = tokio::task::spawn_blocking(move || read_session(&path, trust))
+        // `_pins` keeps `{updater}` and `remote` open (Windows: without delete sharing, so neither
+        // can be renamed away) from before the file is opened until it has been deleted.
+        let (session, _pins) = tokio::task::spawn_blocking(move || read_session(&path, trust))
             .await
             .map_err(|_| Refused::NoSession("reader failed"))??;
         let expected = parse_sha256_hex(&session.token_sha256)
@@ -233,7 +235,9 @@ struct Session {
     written_ms: i64,
 }
 
-fn read_session(path: &Path, trust: Trust) -> Result<Session, Refused> {
+fn read_session(path: &Path, trust: Trust) -> Result<(Session, owner::Pins), Refused> {
+    // The folders first, parent before child, and held: the path cannot change under the open.
+    let pins = owner::pin_folders(path, trust).map_err(Refused::NoSession)?;
     let mut file = open_without_following_links(path)
         .map_err(|_| Refused::NoSession("cannot open"))?;
     let meta = file.metadata().map_err(|_| Refused::NoSession("cannot stat"))?;
@@ -242,15 +246,6 @@ fn read_session(path: &Path, trust: Trust) -> Result<Session, Refused> {
     }
     // Believe the file only if a trusted account owns it and the folder it is in.
     owner::check_file(&file, &meta, trust).map_err(Refused::NoSession)?;
-    if let Some(folder) = path.parent() {
-        owner::check_folder(folder, trust).map_err(Refused::NoSession)?;
-        // Windows: whoever may write the folder above `remote` could swap `remote` itself, so
-        // `{updater}` is held to the same rule.
-        #[cfg(windows)]
-        if let Some(updater) = folder.parent() {
-            owner::check_folder(updater, trust).map_err(Refused::NoSession)?;
-        }
-    }
     if meta.len() > MAX_FILE_LEN {
         return Err(Refused::NoSession("too large"));
     }
@@ -268,12 +263,15 @@ fn read_session(path: &Path, trust: Trust) -> Result<Session, Refused> {
     }
     let parsed: SessionFile =
         serde_json::from_slice(&bytes).map_err(|_| Refused::NoSession("not valid JSON"))?;
-    Ok(Session {
-        session_id: parsed.session_id,
-        token_sha256: parsed.token_sha256,
-        expires_at: parsed.expires_at,
-        written_ms,
-    })
+    Ok((
+        Session {
+            session_id: parsed.session_id,
+            token_sha256: parsed.token_sha256,
+            expires_at: parsed.expires_at,
+            written_ms,
+        },
+        pins,
+    ))
 }
 
 #[cfg(unix)]
@@ -292,8 +290,10 @@ fn open_without_following_links(path: &Path) -> std::io::Result<std::fs::File> {
 fn open_without_following_links(path: &Path) -> std::io::Result<std::fs::File> {
     use std::os::windows::fs::OpenOptionsExt;
     // FILE_FLAG_OPEN_REPARSE_POINT: a link is opened itself, and refused below.
+    // Shared for reading and writing but not deleting: the file cannot be swapped while it is read.
     std::fs::OpenOptions::new()
         .read(true)
+        .share_mode(0x1 | 0x2)
         .custom_flags(0x0020_0000)
         .open(path)
 }

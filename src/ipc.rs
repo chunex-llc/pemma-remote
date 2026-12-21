@@ -1586,6 +1586,25 @@ fn user_main_ipc_server_uid() -> ResultType<u32> {
 }
 
 pub async fn connect(ms_timeout: u64, postfix: &str) -> ResultType<ConnectionTmpl<ConnClient>> {
+    // Pemma Support: whoever serves the connection manager's pipe must be SYSTEM or the session's
+    // user, running this program; anything else is treated as no connection manager at all.
+    #[cfg(target_os = "macos")]
+    if postfix == "_cm" {
+        // The connection manager runs as the console user (or root): another user's process
+        // serving the socket is not it.
+        let connection = connect_with_path(ms_timeout, &Config::ipc_path(postfix)).await?;
+        let peer = connection.peer_uid();
+        if !(peer == Some(0) || (peer.is_some() && peer == active_uid())) {
+            bail!("The connection manager socket is served by another user (uid {:?})", peer);
+        }
+        return Ok(connection);
+    }
+    #[cfg(windows)]
+    if postfix == "_cm" {
+        let client = timeout(ms_timeout, Endpoint::connect(&Config::ipc_path(postfix))).await??;
+        ipc_windows::ensure_cm_server(&client)?;
+        return Ok(ConnectionTmpl::new(client));
+    }
     #[cfg(windows)]
     if is_windows_main_or_service_ipc(postfix) {
         return Ok(ConnectionTmpl::new(

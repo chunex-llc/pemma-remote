@@ -46,6 +46,10 @@ unix-file-copy-paste = [
     "clipboard/unix-file-copy-paste",
 ]
 screencapturekit = ["cpal/screencapturekit"]
+# Pemma Support, for testing only: `--pemma-service` runs the service role on Linux, launching
+# `--server` as its child, so the listener, gate and handoff can be exercised on a Linux box.
+# Not enabled in any build that ships.
+pemma-dev-service = []
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 

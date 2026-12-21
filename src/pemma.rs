@@ -12,44 +12,238 @@ use hbb_common::{allow_err, log};
 
 use crate::server::{create_tcp_connection, new as new_server, ConnectionMeta, ServerPtr};
 
-/// Runs the host: the one listener, the token gate, and RustDesk's connection handling behind it.
+/// Runs the host (the per-session `--server` process): it listens for nothing. The long-lived
+/// privileged service owns the one listener and the token gate, and hands each admitted
+/// connection to this process, the host it launched; this side takes the socket and carries on
+/// with RustDesk's connection handling exactly as for a connection it had accepted itself.
 pub async fn run() -> ! {
     crate::server::check_zombie();
     let server = new_server();
-    // Only a privileged process holds the port. A `--server` an ordinary user started (the GUI's
-    // local hosting, a copy of the program run by hand) must not bind it: it could not be told
-    // from the service's host, and would receive a token meant for it.
-    if !is_privileged() {
-        log::error!(
-            "Pemma Support: not listening, this process is not the privileged service host"
-        );
-        loop {
-            hbb_common::tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
-        }
-    }
-    let listener = pemma_gate::bind_loopback().await;
-    let gate = pemma_gate::Gate::new(pemma_gate::session_file());
-    pemma_gate::serve(listener, gate, move |stream, addr| {
+    // `receive` hands over a socket already made non-blocking and registered with tokio.
+    let on_stream = move |stream: hbb_common::tokio::net::TcpStream| -> bool {
         let server = server.clone();
-        async move { admitted(server, stream, addr).await }
-    })
-    .await;
-    // `serve` runs for the life of the process; if it ever returned, park rather than abort.
+        hbb_common::tokio::spawn(async move {
+            let addr = stream.peer_addr().unwrap_or(pemma_gate::LISTEN_ADDR);
+            admitted(server, stream, addr).await
+        });
+        false
+    };
+    #[cfg(windows)]
+    pemma_gate::receive(pemma_gate::PIPE_NAME, is_the_service, on_stream).await;
+    #[cfg(unix)]
+    pemma_gate::receive(&pemma_gate::default_socket_path(), 0, on_stream).await;
+    // `receive` runs for the life of the process; if it ever returned, park rather than abort.
     loop {
         hbb_common::tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
     }
 }
 
-/// LocalSystem on Windows, root elsewhere.
-fn is_privileged() -> bool {
-    #[cfg(windows)]
-    {
-        crate::platform::is_root()
+/// Whether the process serving the handoff pipe is the Pemma Support service: LocalSystem, and
+/// this program's own image.
+#[cfg(windows)]
+fn is_the_service(pid: u32) -> bool {
+    crate::platform::windows::is_process_running_as_system(pid).unwrap_or(false)
+        && crate::ipc::ensure_peer_executable_matches_current_by_pid_opt(Some(pid), "pemma-handoff")
+            .is_ok()
+}
+
+/// Starts the service's side on Windows (called by the service once it is running): the one
+/// listener behind the token gate, bound once with the exclusive bind and never released while
+/// the service lives, and the handoff pipe to the host it launches.
+#[cfg(windows)]
+pub fn start_service() {
+    hbb_common::tokio::spawn(async {
+        pemma_gate::run_service(pemma_gate::global_registry().clone()).await
+    });
+}
+
+/// The service launched `process` as the host for the current session. The registry keeps its own
+/// duplicate of the handle, which holds the process id for as long as that host is the current one.
+#[cfg(windows)]
+pub fn host_launched(process: usize) {
+    use windows::Win32::Foundation::{
+        CloseHandle, DuplicateHandle, DUPLICATE_SAME_ACCESS, HANDLE as WinHANDLE,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessId};
+
+    struct OwnedHandle(WinHANDLE);
+    // A process handle is usable from any thread.
+    unsafe impl Send for OwnedHandle {}
+    unsafe impl Sync for OwnedHandle {}
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
     }
-    #[cfg(not(windows))]
-    {
-        unsafe { hbb_common::libc::geteuid() == 0 }
+
+    let source = WinHANDLE(process as _);
+    let pid = unsafe { GetProcessId(source) };
+    if pid == 0 {
+        log::error!("Pemma Support: cannot read the id of the host it launched");
+        pemma_gate::global_registry().clear();
+        return;
     }
+    let mut duplicate = WinHANDLE::default();
+    let duplicated = unsafe {
+        DuplicateHandle(
+            GetCurrentProcess(),
+            source,
+            GetCurrentProcess(),
+            &mut duplicate,
+            0,
+            false,
+            DUPLICATE_SAME_ACCESS,
+        )
+    };
+    if duplicated.is_err() {
+        log::error!("Pemma Support: cannot keep the host it launched; no sessions until it is relaunched");
+        pemma_gate::global_registry().clear();
+        return;
+    }
+    pemma_gate::global_registry().host_launched(pid, Box::new(OwnedHandle(duplicate)));
+}
+
+/// The service side on Unix (macOS): the root daemon owns the listener and the gate, launches the
+/// host for the console user itself with `spawn`, and records it. `active_user` names the user at
+/// the console; when it changes the host is replaced.
+///
+/// The launcher may run the host through a wrapper (`launchctl asuser`), so a direct child of the
+/// launched process counts as the host too.
+#[cfg(unix)]
+#[allow(dead_code)]
+pub fn start_unix_service<F, U>(mut spawn: F, active_user: U)
+where
+    F: FnMut() -> hbb_common::ResultType<Option<std::process::Child>> + Send + 'static,
+    U: Fn() -> String + Send + 'static,
+{
+    use std::time::Duration;
+
+    let registry = pemma_gate::global_registry().clone();
+    let for_runtime = registry.clone();
+    let runtime = std::thread::Builder::new()
+        .name("pemma-service".to_owned())
+        .spawn(move || match hbb_common::tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => runtime.block_on(async {
+                pemma_gate::run_service(
+                    for_runtime,
+                    pemma_gate::default_socket_path(),
+                    Some(parent_pid),
+                )
+                .await
+            }),
+            Err(err) => log::error!("Pemma Support: cannot start the service listener: {}", err),
+        });
+    if let Err(err) = runtime {
+        log::error!("Pemma Support: cannot start the service listener: {}", err);
+        return;
+    }
+    let launcher = std::thread::Builder::new()
+        .name("pemma-host-launcher".to_owned())
+        .spawn(move || {
+            let mut user = String::new();
+            let mut host: Option<std::process::Child> = None;
+            loop {
+                let now = active_user();
+                if !now.is_empty() && now != user {
+                    user = now;
+                    stop_host(&mut host, &registry);
+                }
+                if let Some(child) = host.as_mut() {
+                    if has_exited(child) {
+                        // Forget it before it is reaped: until then its id is still reserved, and
+                        // after it, a new process could be given the same one.
+                        registry.clear();
+                        if let Some(mut gone) = host.take() {
+                            gone.wait().ok();
+                        }
+                    }
+                }
+                if host.is_none() && !user.is_empty() {
+                    match spawn() {
+                        Ok(Some(child)) => {
+                            registry.host_launched(child.id(), Box::new(()));
+                            host = Some(child);
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            log::error!("Pemma Support: cannot launch the host: {}", err);
+                            std::thread::sleep(Duration::from_secs(3));
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(300));
+            }
+        });
+    if let Err(err) = launcher {
+        log::error!("Pemma Support: cannot start the host launcher: {}", err);
+    }
+}
+
+/// Whether the child has exited, without reaping it (`WNOWAIT`): its process id stays reserved
+/// until the caller waits for it.
+#[cfg(unix)]
+fn has_exited(child: &std::process::Child) -> bool {
+    use hbb_common::libc;
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            child.id() as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if rc != 0 {
+        // Cannot tell: treat it as gone, which only ever costs a relaunch.
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    let pid = unsafe { info.si_pid() };
+    #[cfg(not(target_os = "linux"))]
+    let pid = info.si_pid;
+    pid != 0
+}
+
+#[cfg(unix)]
+fn stop_host(host: &mut Option<std::process::Child>, registry: &pemma_gate::HostRegistry) {
+    if let Some(mut child) = host.take() {
+        // Forget it first: connections go to no one rather than to a host on its way out.
+        registry.clear();
+        child.kill().ok();
+        child.wait().ok();
+    }
+}
+
+/// The parent of process `pid`, if the system will say.
+#[cfg(target_os = "macos")]
+fn parent_pid(pid: u32) -> Option<u32> {
+    use hbb_common::libc;
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    let got = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            &mut info as *mut libc::proc_bsdinfo as *mut libc::c_void,
+            size,
+        )
+    };
+    (got == size).then(|| info.pbi_ppid)
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn parent_pid(pid: u32) -> Option<u32> {
+    // /proc/<pid>/stat: "pid (comm) state ppid ..."; comm may contain spaces and parentheses.
+    let stat = std::fs::read_to_string(format!("/proc/{}/stat", pid)).ok()?;
+    let after_comm = &stat[stat.rfind(')')? + 1..];
+    after_comm.split_whitespace().nth(1)?.parse().ok()
 }
 
 /// A peer that passed the gate. The token was the authorisation, so RustDesk's own handshake runs
@@ -158,6 +352,32 @@ mod tests {
         assert!(switch_allowed("audio", false));
         assert!(switch_allowed("keyboard", true));
         assert!(switch_allowed("file", true));
+    }
+
+    /// The host's exit is seen without reaping it, so its id stays reserved until the registry
+    /// has been cleared.
+    #[cfg(unix)]
+    #[test]
+    fn an_exited_host_is_seen_without_being_reaped() {
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let mut seen = false;
+        for _ in 0..200 {
+            if super::has_exited(&child) {
+                seen = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(seen, "the exit is noticed");
+        // Still there to wait for: it was not reaped by looking.
+        assert!(child.try_wait().unwrap().is_some());
+        let mut running = std::process::Command::new("sleep").arg("5").spawn().unwrap();
+        assert!(!super::has_exited(&running));
+        running.kill().ok();
+        running.wait().ok();
     }
 
     #[test]

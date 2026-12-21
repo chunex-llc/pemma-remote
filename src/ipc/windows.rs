@@ -133,6 +133,31 @@ fn ensure_server(client: &ConnectionClient, require_system: bool) -> ResultType<
     Ok(())
 }
 
+/// The connection manager's pipe is served by the session user's process (or SYSTEM's), running
+/// this program. A pipe served by another account's process, or by another program, is refused:
+/// the host would otherwise send it the session's details and take its commands.
+pub(super) fn ensure_cm_server(client: &ConnectionClient) -> ResultType<()> {
+    let pipe = HANDLE(client.as_raw_handle());
+    let mut pid = 0;
+    unsafe { GetNamedPipeServerProcessId(pipe, &mut pid) }
+        .context("Failed to resolve the connection manager's process")?;
+    if pid == 0 {
+        bail!("The connection manager's process is unavailable");
+    }
+    let accepted = match platform::is_process_system_or_console_user(pid) {
+        Ok(accepted) => accepted,
+        Err(error) => {
+            hbb_common::throttled_log!(AUTH_LOG_INTERVAL, warn, "Cannot identify the connection manager: {}", error);
+            false
+        }
+    };
+    if !accepted {
+        bail!("The connection manager pipe is served by an account that is not SYSTEM or the session's user");
+    }
+    super::ipc_auth::ensure_peer_executable_matches_current_by_pid_opt(Some(pid), "_cm")?;
+    Ok(())
+}
+
 fn ensure_pipe_security(pipe: HANDLE, require_system: bool) -> ResultType<bool> {
     let mut owner = PSID::default();
     let mut dacl = std::ptr::null_mut();
