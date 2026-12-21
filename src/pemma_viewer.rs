@@ -277,4 +277,62 @@ mod tests {
         assert_eq!(link_from_args(&args(&["--view"])), None);
         assert_eq!(link_from_args(&args(&["--view", "pemma-remote://x"])), Some("pemma-remote://x".to_owned()));
     }
+
+    /// Run by `res/pemma/e2e_viewer.sh` against a real host (the development service on a Linux box
+    /// with a virtual display) and a stand-in for Pemma's server: opens the link in
+    /// `PEMMA_E2E_LINK`, does the client's side of RustDesk's login by hand, and waits for the
+    /// host's screen (video frames) to arrive through the whole chain.
+    #[test]
+    #[ignore = "needs the host and the stand-in server that res/pemma/e2e_viewer.sh starts"]
+    fn e2e_a_viewer_session_gets_the_hosts_screen() {
+        use base::message_proto::{login_response, message, LoginRequest, Message};
+        use hbb_common::protobuf::Message as _;
+        let link = std::env::var("PEMMA_E2E_LINK").expect("PEMMA_E2E_LINK");
+        enter_viewer_mode();
+        set_pending_link(link);
+        let Opened::Session(id) = open_pending() else { panic!("the link was not opened") };
+        let runtime = hbb_common::tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let mut stream = connect(&id).await.expect("a stream to the host through the stand-in");
+            let started = std::time::Instant::now();
+            let (mut hash, mut host, mut displays, mut frames, mut bytes) = (false, String::new(), 0, 0, 0usize);
+            while started.elapsed() < std::time::Duration::from_secs(60) && frames < 3 {
+                let Some(next) = stream.next_timeout(10_000).await else { break };
+                let Ok(raw) = next else { break };
+                let Ok(msg) = Message::parse_from_bytes(&raw) else { continue };
+                match msg.union {
+                    Some(message::Union::Hash(_)) if !hash => {
+                        hash = true;
+                        let mut login = LoginRequest::new();
+                        login.username = "e2e".into();
+                        login.my_id = "e2e-viewer".into();
+                        login.my_name = "e2e".into();
+                        login.my_platform = "Linux".into();
+                        login.version = "1.5.5".into();
+                        login.session_id = 1;
+                        let mut out = Message::new();
+                        out.set_login_request(login);
+                        stream.send_raw(out.write_to_bytes().unwrap()).await.unwrap();
+                    }
+                    Some(message::Union::LoginResponse(response)) => match response.union {
+                        Some(login_response::Union::PeerInfo(info)) => {
+                            host = info.hostname.clone();
+                            displays = info.displays.len();
+                        }
+                        Some(login_response::Union::Error(error)) => panic!("the host refused the login: {}", error),
+                        _ => {}
+                    },
+                    Some(message::Union::VideoFrame(_)) => {
+                        frames += 1;
+                        bytes += raw.len();
+                    }
+                    _ => {}
+                }
+            }
+            println!("E2E hash={} host={:?} displays={} video_frames={} video_bytes={}", hash, host, displays, frames, bytes);
+            assert!(hash, "the host never started the login");
+            assert!(displays > 0, "the host reported no display");
+            assert!(frames >= 1, "no video frame came through");
+        });
+    }
 }

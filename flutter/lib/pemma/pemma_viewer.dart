@@ -5,7 +5,7 @@
 // (`docs/pemma.md`, "The viewer's transport").
 
 import 'dart:async';
-import 'dart:ffi' show Bool, DynamicLibrary;
+import 'dart:ffi' show Bool, DynamicLibrary, DynamicLibraryExtension;
 import 'dart:io';
 
 import 'package:desktop_multi_window/desktop_multi_window.dart';
