@@ -228,6 +228,27 @@ jobs:
         with:
           version: ${{ env.LLVM_VERSION }}
 
+      - name: Provide unzip for flutter-action
+        # The Windows images no longer carry unzip, which flutter-action runs: `unzip -q -o FILE -d DIR`.
+        shell: bash
+        run: |
+          shim="$(cygpath -u "$RUNNER_TEMP")/shim"
+          mkdir -p "$shim"
+          cat > "$shim/unzip" <<'SHIM'
+          #!/usr/bin/env bash
+          while [ $# -gt 0 ]; do
+            case "$1" in -d) dir="$2"; shift 2 ;; -*) shift ;; *) file="$1"; shift ;; esac
+          done
+          mkdir -p "$dir"
+          if command -v 7z >/dev/null 2>&1; then
+            7z x -y -bso0 -bsp0 -o"$(cygpath -w "$dir")" "$(cygpath -w "$file")"
+          else
+            powershell -NoProfile -Command "Expand-Archive -Force -LiteralPath '$(cygpath -w "$file")' -DestinationPath '$(cygpath -w "$dir")'"
+          fi
+          SHIM
+          chmod +x "$shim/unzip"
+          echo "$(cygpath -w "$shim")" >> "$GITHUB_PATH"
+
       - name: Install flutter
         id: flutter
         # subosito ships only an x64 Windows SDK; the arm64 runner re-bootstraps Dart below.
