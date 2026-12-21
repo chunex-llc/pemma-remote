@@ -41,10 +41,15 @@ serving that connection is the Pemma Support remote service running as LocalSyst
    is `127.0.0.1:21118` and whose remote endpoint is this socket's own local endpoint, that is, the
    server end of the connection just made (not any listener on the port, which could be another process
    by now);
-3. open the owning PID and check that its token's account is `S-1-5-18` (LocalSystem), and that its
-   image is the Pemma Support remote service. The image path alone is not enough: a standard user can
-   run a copy of the program, and only the account separates it from the service;
-4. only then write the 36 bytes. If anything differs, close without sending the token.
+3. find the listening row too (`127.0.0.1:21118`, state LISTEN) and require its PID to equal the
+   connection row's PID: the process that accepted this connection is the one holding the port;
+4. open that PID and **keep the process handle open for the whole check** (so the PID cannot be reused
+   by another process meanwhile). Check that its token's account is `S-1-5-18` (LocalSystem), and that
+   its image is the Pemma Support remote service. The image path alone is not enough: a standard user
+   can run a copy of the program, and only the account separates it from the service. If the agent
+   cannot open a LocalSystem process's token, it may read the account from
+   `WTSEnumerateProcessesEx` (level 1, `pUserSid`) instead;
+5. only then write the 36 bytes. If anything differs, close without sending the token.
 
 The token is a one-time secret: a process that is not the service must never receive it.
 
@@ -91,10 +96,20 @@ A connection is admitted only when all of these hold; the file is read again for
 - **who made it**: the open file, and the folder it is in, are owned by a trusted account, or the file
   is not believed. Windows: the owner (read with `GetSecurityInfo` on the open handle) is SYSTEM
   (`S-1-5-18`) or Administrators (`S-1-5-32-544`), and the folder is a plain folder, not a link.
-  Unix: `uid == 0`, and neither the file nor the folder is writable by group or others. The updater
-  must therefore create the folder and the file as SYSTEM/root (the folder as the first step of
-  installing, with permissions that give standard users no write access: an inherited
-  `%ProgramData%` folder lets any user create files in it);
+  Unix: `uid == 0`, and neither the file nor the folder is writable by group or others.
+  Windows also reads the DACL of the open file and of the folder, and refuses a missing (NULL) DACL,
+  an entry type it does not know, and any allow entry that applies to the object itself (not
+  inherit-only) and gives an account other than SYSTEM or Administrators any of: add file, add
+  subdirectory, delete child, delete, change permissions, take ownership, generic write or all (for the
+  file, also write data, append, write attributes, write extended attributes). Any error reading
+  these refuses. The file must have exactly one link (a hard link puts the same file under a name in
+  a folder someone else controls). The same folder rule applies to `{updater}` (`PemmaSupportUpdate`)
+  above `remote`, so a pre-created `{updater}` cannot swap `remote`; each is opened by handle without
+  following a link, and a junction or symlink is refused.
+  The updater must therefore create `{updater}`, `remote` and the file as SYSTEM, with protected
+  permissions (inheritance removed; SYSTEM and Administrators full control, others at most read). A
+  folder that inherits `%ProgramData%`'s permissions lets standard users create files in it and is
+  refused;
 - the frame's SHA-256 equals `tokenSha256` (compared in constant time);
 - the time now is before `expiresAt`;
 - `expiresAt` is at most 10 minutes after the file was **written**, taken as the file's last-modified
@@ -107,8 +122,9 @@ A connection is admitted only when all of these hold; the file is read again for
 A wrong token, an expired or too-long session, a missing or malformed file all leave the file as it is
 (the updater owns it; a wrong guess must not cancel the real session). A peer that does not deliver the
 whole frame within 5 seconds is dropped, and each connection is checked in its own task, so a silent
-peer does not hold up the next one. At most 32 connections wait at the gate at once; a connection past
-that is closed unread.
+peer does not hold up the next one. Up to 2048 connections wait at the gate at once; when that many
+are waiting, the oldest is dropped to take the newest, so a loop of silent local connections never
+keeps the real viewer out.
 
 Each TCP connection needs its own token. File transfer, terminal windows and a reconnect after a drop
 open separate TCP connections (RustDesk gives each its own), so a viewer that opens them needs a
@@ -130,6 +146,30 @@ and tunnels, camera, remote printer, audio (the host's sound, and voice call), w
 cursor"). "Switch sides" (which would make this PC dial a peer-named address) is refused. There is no
 plugin framework in this build. A peer's avatar is shown only if it is an inline `data:image/` value; a
 URL is dropped, so the connection window never fetches one.
+
+## Known behaviour
+
+- File transfer lets the controller name any path, including a UNC path (`\\server\share`). The host
+  then opens it as the machine account, which makes a Windows PC open an SMB connection to that
+  server. This is a controller action (the controller can do anything on the PC), and it is not
+  changed here.
+- Terminal and screen control can likewise make the PC connect anywhere; "no network" means the host
+  program makes no connection of its own, not that a controller's commands are confined.
+
+## Next slice
+
+These are agreed and not part of this change:
+
+- The gate and the listener move into the long-lived service (LocalSystem on Windows, root on macOS),
+  and an admitted connection is handed only to the session process that the service itself launched
+  (`WSADuplicateSocket` on Windows, `SCM_RIGHTS` on macOS). The listener is then never released across
+  `--server` relaunches, and the macOS host can delete the root-owned `session.json`. The exclusive
+  bind stays.
+- Until then, connections still open after a `--server` relaunch can keep the exclusive bind from
+  succeeding for several minutes (they linger in TIME_WAIT-like states), delaying the new host's
+  listener; the retry loop keeps trying every second.
+- Check who owns the connection-manager pipe (`\\.\pipe\RustDesk\query_cm`) before using it, so
+  another local account cannot squat it and act as the session's connection manager.
 
 ## macOS
 

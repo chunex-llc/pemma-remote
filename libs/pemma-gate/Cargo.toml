@@ -8,6 +8,10 @@ description = "Pemma Support: the token gate and loopback listener of the remote
 # Pemma's own code, kept out of RustDesk's crates so a merge from upstream never touches it.
 # It depends on nothing of RustDesk's, so its tests build and run without vcpkg.
 
+[features]
+# Test hooks (an owner-check bypass and gate options). The host must not enable it.
+test-hooks = []
+
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 log = "0.4"
@@ -22,7 +26,7 @@ libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 socket2 = "0.5"
-winapi = { version = "0.3", features = ["accctrl", "aclapi", "combaseapi", "knownfolders", "minwindef", "ntdef", "securitybaseapi", "shlobj", "winbase", "winerror", "winnt", "winsock2"] }
+winapi = { version = "0.3", features = ["accctrl", "aclapi", "combaseapi", "fileapi", "knownfolders", "minwindef", "ntdef", "securitybaseapi", "shlobj", "winbase", "winerror", "winnt", "winsock2"] }
 
 [dev-dependencies]
 tempfile = "3"

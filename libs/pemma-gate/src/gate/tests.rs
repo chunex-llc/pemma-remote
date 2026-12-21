@@ -396,41 +396,6 @@ async fn a_stamp_a_little_ahead_is_clock_slack_not_a_refusal() {
     assert_eq!(admit_bytes(&gate(path), &frame(&TOKEN)).await, Ok(()));
 }
 
-#[tokio::test]
-async fn at_most_the_cap_wait_at_the_gate_and_the_rest_are_closed_unread() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = good_session(dir.path());
-    let gate = Gate::with_options(
-        path,
-        GateOptions {
-            timeout: Duration::from_secs(2),
-            trust: Trust::current_user_for_tests(),
-            max_pending: 2,
-        },
-    );
-    let (addr, mut admitted) = serve_for_test(gate).await;
-    // Two silent clients fill the places.
-    let _a = TcpStream::connect(addr).await.unwrap();
-    let _b = TcpStream::connect(addr).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    // A third is closed at once, without waiting for the timeout.
-    let mut third = TcpStream::connect(addr).await.unwrap();
-    let mut buf = Vec::new();
-    let n = tokio::time::timeout(Duration::from_millis(1500), third.read_to_end(&mut buf))
-        .await
-        .expect("a connection past the cap is closed at once")
-        .unwrap_or(0);
-    assert_eq!(n, 0);
-    // Once the places free up, a good client gets in.
-    tokio::time::sleep(Duration::from_millis(2200)).await;
-    let mut good = TcpStream::connect(addr).await.unwrap();
-    good.write_all(&frame(&TOKEN)).await.unwrap();
-    assert!(tokio::time::timeout(Duration::from_secs(5), admitted.recv())
-        .await
-        .unwrap()
-        .is_some());
-}
-
 #[cfg(unix)]
 mod unix_owner {
     use super::*;
@@ -538,6 +503,11 @@ mod windows_owner {
     use super::*;
     use crate::owner::win::*;
     use std::os::windows::io::AsRawHandle;
+    use std::process::Command;
+
+    const SYSTEM: &str = "*S-1-5-18";
+    const ADMINS: &str = "*S-1-5-32-544";
+    const USERS: &str = "*S-1-5-32-545";
 
     /// A well-known SID, as the buffer `sid_is` compares against.
     fn sid_of(kind: u32) -> Vec<u8> {
@@ -551,6 +521,48 @@ mod windows_owner {
         buf
     }
 
+    /// Runs icacls; these tests run as an administrator on the CI runners.
+    fn icacls(args: &[&str]) {
+        let out = Command::new("icacls").args(args).output().expect("icacls");
+        assert!(
+            out.status.success(),
+            "icacls {:?}: {}{}",
+            args,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn s(p: &Path) -> String {
+        p.to_str().unwrap().to_owned()
+    }
+
+    /// A folder only SYSTEM and Administrators can change; everyone else reads.
+    fn protected_folder() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let p = s(dir.path());
+        icacls(&[&p, "/inheritance:r", "/grant:r", &format!("{SYSTEM}:(OI)(CI)F"), &format!("{ADMINS}:(OI)(CI)F"), &format!("{USERS}:(OI)(CI)RX")]);
+        dir
+    }
+
+    fn protected_file(dir: &Path) -> PathBuf {
+        let path = dir.join("session.json");
+        std::fs::write(&path, "{}").unwrap();
+        let p = s(&path);
+        icacls(&[&p, "/inheritance:r", "/grant:r", &format!("{SYSTEM}:F"), &format!("{ADMINS}:F"), &format!("{USERS}:R")]);
+        path
+    }
+
+    fn folder_dacl(path: &Path) -> Result<(), Why> {
+        let dir = open_folder(path).unwrap();
+        dacl_of_handle_is_safe(dir.as_raw_handle() as _, Kind::Folder)
+    }
+
+    fn file_dacl(path: &Path) -> Result<(), Why> {
+        let file = std::fs::File::open(path).unwrap();
+        dacl_of_handle_is_safe(file.as_raw_handle() as _, Kind::File)
+    }
+
     #[test]
     fn only_system_and_administrators_are_trusted_owners() {
         let trusted = |kind| is_trusted_sid(sid_of(kind).as_mut_ptr() as _);
@@ -561,17 +573,84 @@ mod windows_owner {
     }
 
     #[test]
+    fn a_properly_protected_folder_and_file_are_accepted() {
+        let dir = protected_folder();
+        let file = protected_file(dir.path());
+        assert_eq!(folder_dacl(dir.path()), Ok(()));
+        assert_eq!(file_dacl(&file), Ok(()));
+    }
+
+    #[test]
+    fn a_folder_that_lets_users_add_files_or_change_it_is_refused() {
+        // add file, add subdirectory, delete child, delete, change permissions, take ownership
+        for right in ["WD", "AD", "DC", "D", "WDAC", "WO", "GW", "GA"] {
+            let dir = protected_folder();
+            icacls(&[&s(dir.path()), "/grant", &format!("{USERS}:({right})")]);
+            assert_eq!(folder_dacl(dir.path()), Err(Why::WritableBy), "{}", right);
+        }
+    }
+
+    #[test]
+    fn rights_that_only_inherit_or_only_read_do_not_refuse_a_folder() {
+        let dir = protected_folder();
+        // Users may create files in what is made inside later, but not in this folder.
+        icacls(&[&s(dir.path()), "/grant", &format!("{USERS}:(OI)(CI)(IO)(WD)")]);
+        assert_eq!(folder_dacl(dir.path()), Ok(()));
+    }
+
+    #[test]
+    fn a_file_that_users_can_write_is_refused() {
+        // write data, append, write attributes, write extended attributes, delete, change
+        // permissions, take ownership
+        for right in ["WD", "AD", "WA", "WEA", "D", "WDAC", "WO", "GW", "GA"] {
+            let dir = protected_folder();
+            let file = protected_file(dir.path());
+            icacls(&[&s(&file), "/grant", &format!("{USERS}:({right})")]);
+            assert_eq!(file_dacl(&file), Err(Why::WritableBy), "{}", right);
+        }
+    }
+
+    #[test]
+    fn a_hard_linked_file_is_refused() {
+        let dir = protected_folder();
+        let file = protected_file(dir.path());
+        let f = std::fs::File::open(&file).unwrap();
+        assert_eq!(link_count(f.as_raw_handle() as _).unwrap(), 1);
+        std::fs::hard_link(&file, dir.path().join("elsewhere.json")).unwrap();
+        assert_eq!(link_count(f.as_raw_handle() as _).unwrap(), 2);
+        let f2 = std::fs::File::open(&file).unwrap();
+        let meta = f2.metadata().unwrap();
+        assert_eq!(
+            crate::owner::check_file(&f2, &meta, Trust::System),
+            Err("the file has more than one link")
+        );
+    }
+
+    #[test]
+    fn a_junction_in_place_of_a_folder_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let link = dir.path().join("link");
+        let out = Command::new("cmd")
+            .args(["/C", "mklink", "/J", &s(&link), &s(&target)])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+        assert_eq!(
+            crate::owner::check_folder(&link, Trust::System),
+            Err("the folder is not a plain folder")
+        );
+    }
+
+    #[test]
     fn the_owner_of_an_open_file_and_folder_can_be_read() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("f");
         let file = std::fs::File::create(&path).unwrap();
         // Who owns it depends on the account running the test; reading it must work.
         owner_is_trusted(file.as_raw_handle() as _).unwrap();
-        let meta = file.metadata().unwrap();
-        // A folder check with no owner rule passes; with the host's rule it answers, either way.
         assert_eq!(crate::owner::check_folder(dir.path(), Trust::AnyOwner), Ok(()));
-        let _ = crate::owner::check_folder(dir.path(), Trust::System);
-        let _ = crate::owner::check_file(&file, &meta, Trust::System);
     }
 
     #[test]
@@ -582,15 +661,90 @@ mod windows_owner {
     }
 
     #[tokio::test]
-    async fn the_hosts_policy_decides_by_owner_not_by_who_asks() {
-        // Whatever account runs this test owns the file it makes; the host's policy must give the
-        // same answer as the owner check does for it.
-        let dir = tempfile::tempdir().unwrap();
-        let path = good_session(dir.path());
-        let file = std::fs::File::open(&path).unwrap();
-        let file_trusted = owner_is_trusted(file.as_raw_handle() as _).unwrap();
-        let dir_trusted = crate::owner::check_folder(dir.path(), Trust::System).is_ok();
-        let result = admit_bytes(&Gate::new(path), &frame(&TOKEN)).await;
-        assert_eq!(result.is_ok(), file_trusted && dir_trusted, "{:?}", result);
+    async fn the_hosts_policy_admits_a_protected_location_when_its_owner_is_trusted() {
+        // `{updater}\remote\session.json`, protected the way the updater should make it. Whether
+        // the owner is trusted depends on the account running the test (elevated administrators
+        // own what they make as Administrators), so the answer must follow the owner check.
+        let root = protected_folder();
+        let remote = root.path().join("remote");
+        std::fs::create_dir(&remote).unwrap();
+        icacls(&[&s(&remote), "/inheritance:r", "/grant:r", &format!("{SYSTEM}:(OI)(CI)F"), &format!("{ADMINS}:(OI)(CI)F")]);
+        let path = remote.join("session.json");
+        let now = SystemTime::now();
+        std::fs::write(&path, session_json(&TOKEN, now + Duration::from_secs(300))).unwrap();
+        icacls(&[&s(&path), "/inheritance:r", "/grant:r", &format!("{SYSTEM}:F"), &format!("{ADMINS}:F")]);
+        let owners_trusted = {
+            let f = std::fs::File::open(&path).unwrap();
+            let d = open_folder(&remote).unwrap();
+            let u = open_folder(root.path()).unwrap();
+            owner_is_trusted(f.as_raw_handle() as _).unwrap()
+                && owner_is_trusted(d.as_raw_handle() as _).unwrap()
+                && owner_is_trusted(u.as_raw_handle() as _).unwrap()
+        };
+        let result = admit_bytes(&Gate::new(path.clone()), &frame(&TOKEN)).await;
+        assert_eq!(result.is_ok(), owners_trusted, "{:?}", result);
+        // And a Users-writable `remote` folder is refused whoever owns it.
+        icacls(&[&s(&remote), "/grant", &format!("{USERS}:(OI)(CI)(WD)")]);
+        std::fs::write(&path, session_json(&TOKEN, now + Duration::from_secs(300))).unwrap();
+        assert!(admit_bytes(&Gate::new(path), &frame(&TOKEN)).await.is_err());
     }
+}
+
+#[tokio::test]
+async fn a_real_token_is_admitted_while_the_waiting_set_is_full_and_the_oldest_is_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = good_session(dir.path());
+    // A long timeout: admission below must come from making room, not from the timeout.
+    let gate = Gate::with_options(
+        path,
+        GateOptions {
+            timeout: Duration::from_secs(60),
+            trust: Trust::current_user_for_tests(),
+            max_pending: 4,
+        },
+    );
+    let (addr, mut admitted) = serve_for_test(gate).await;
+    let mut silent = Vec::new();
+    for _ in 0..4 {
+        silent.push(TcpStream::connect(addr).await.unwrap());
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    // The set is full. A fifth, with the real token, takes the place of the oldest.
+    let mut good = TcpStream::connect(addr).await.unwrap();
+    good.write_all(&frame(&TOKEN)).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), admitted.recv())
+        .await
+        .expect("a full waiting set must not keep the real viewer out")
+        .unwrap();
+    // The oldest silent connection was the one dropped.
+    let mut buf = Vec::new();
+    let n = tokio::time::timeout(Duration::from_secs(5), silent[0].read_to_end(&mut buf))
+        .await
+        .expect("the oldest waiting connection is closed")
+        .unwrap_or(0);
+    assert_eq!(n, 0);
+}
+
+#[tokio::test]
+async fn a_loop_of_silent_connections_cannot_keep_the_viewer_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let gate = Gate::with_options(
+        good_session(dir.path()),
+        GateOptions {
+            timeout: Duration::from_secs(60),
+            trust: Trust::current_user_for_tests(),
+            max_pending: 8,
+        },
+    );
+    let (addr, mut admitted) = serve_for_test(gate).await;
+    let mut held = Vec::new();
+    for _ in 0..200 {
+        held.push(TcpStream::connect(addr).await.unwrap());
+    }
+    let mut good = TcpStream::connect(addr).await.unwrap();
+    good.write_all(&frame(&TOKEN)).await.unwrap();
+    assert!(tokio::time::timeout(Duration::from_secs(5), admitted.recv())
+        .await
+        .unwrap()
+        .is_some());
 }

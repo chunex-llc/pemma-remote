@@ -34,7 +34,10 @@ pub async fn run() -> ! {
         async move { admitted(server, stream, addr).await }
     })
     .await;
-    unreachable!("serve does not return");
+    // `serve` runs for the life of the process; if it ever returned, park rather than abort.
+    loop {
+        hbb_common::tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+    }
 }
 
 /// LocalSystem on Windows, root elsewhere.
@@ -142,6 +145,11 @@ mod tests {
             "data:image/png;base64,AAAA"
         );
         assert_eq!(sanitize_avatar("DATA:IMAGE/png;base64,AA"), "DATA:IMAGE/png;base64,AA");
+        // A multi-byte character across byte 11 must not panic (panic = abort kills the host).
+        assert_eq!(sanitize_avatar("aaaaaaaaaa€more"), "");
+        assert_eq!(sanitize_avatar("データ画像データ画像"), "");
+        assert_eq!(sanitize_avatar("data:image\u{e9}/x"), "");
+        assert_eq!(sanitize_avatar("short"), "");
     }
 
     #[test]
@@ -203,7 +211,13 @@ pub fn remote_message_allowed(msg: &base::message_proto::Message) -> bool {
 /// `http(s)://` value by fetching it, so only an inline `data:` image is kept.
 pub fn sanitize_avatar(avatar: &str) -> String {
     let trimmed = avatar.trim();
-    if trimmed.len() >= 11 && trimmed[..11].eq_ignore_ascii_case("data:image/") {
+    // Bytes, not a string slice: the peer chooses the text, and a slice that cuts a multi-byte
+    // character in two would panic, which aborts the host.
+    let is_inline_image = trimmed
+        .as_bytes()
+        .get(..11)
+        .map_or(false, |prefix| prefix.eq_ignore_ascii_case(b"data:image/"));
+    if is_inline_image {
         trimmed.to_owned()
     } else {
         String::new()

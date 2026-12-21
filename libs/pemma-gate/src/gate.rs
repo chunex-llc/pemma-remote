@@ -6,6 +6,7 @@
 //! file, so one token opens one session. Everything else is [`Refused`] and the caller drops the
 //! stream without having spoken.
 
+use std::convert::TryFrom;
 use std::fmt;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -34,8 +35,9 @@ pub const MAX_SESSION_LIFETIME: Duration = Duration::from_secs(10 * 60);
 const MAX_FILE_LEN: u64 = 4096;
 /// A file stamped later than now by more than this is not one the updater just wrote.
 const CLOCK_SLACK: Duration = Duration::from_secs(5);
-/// Connections that may wait at the gate at once; the rest are closed unread.
-pub const MAX_PENDING: usize = 32;
+/// Connections that may wait at the gate at once. Past it the oldest waiting connection is
+/// dropped to make room, so a silent peer never holds up the next one.
+pub const MAX_PENDING: usize = 2048;
 
 /// Why a connection was turned away. Only logged, never sent.
 #[derive(Debug, PartialEq, Eq)]
@@ -87,13 +89,16 @@ pub enum Trust {
     /// SYSTEM or Administrators (Windows); root (Unix). What the host runs with.
     System,
     /// Owned by this Unix user. For tests only; the mode rules still apply.
-    #[cfg(unix)]
+    #[cfg(all(unix, any(test, feature = "test-hooks")))]
+    #[doc(hidden)]
     Uid(u32),
-    /// No owner check. For tests only.
+    /// No owner or permission check. For tests only.
+    #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)]
     AnyOwner,
 }
 
+#[cfg(any(test, feature = "test-hooks"))]
 impl Trust {
     /// The policy a test running as an ordinary user can satisfy.
     #[doc(hidden)]
@@ -109,7 +114,10 @@ impl Trust {
     }
 }
 
-/// How a [`Gate`] behaves. [`GateOptions::default`] is what the host uses.
+/// How a [`Gate`] behaves in a test. The host never builds one: it uses [`Gate::new`]. Not
+/// compiled unless the crate's own tests, or the `test-hooks` feature (which the host does not
+/// enable), ask for it.
+#[cfg(any(test, feature = "test-hooks"))]
 #[derive(Clone, Copy, Debug)]
 pub struct GateOptions {
     pub timeout: Duration,
@@ -117,6 +125,7 @@ pub struct GateOptions {
     pub max_pending: usize,
 }
 
+#[cfg(any(test, feature = "test-hooks"))]
 impl Default for GateOptions {
     fn default() -> Self {
         Self {
@@ -139,15 +148,20 @@ pub struct Gate {
 
 impl Gate {
     pub fn new(path: PathBuf) -> Arc<Self> {
-        Self::with_options(path, GateOptions::default())
+        Self::build(path, GATE_TIMEOUT, Trust::System, MAX_PENDING)
     }
 
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn with_options(path: PathBuf, options: GateOptions) -> Arc<Self> {
+        Self::build(path, options.timeout, options.trust, options.max_pending)
+    }
+
+    fn build(path: PathBuf, timeout: Duration, trust: Trust, max_pending: usize) -> Arc<Self> {
         Arc::new(Self {
             path,
-            timeout: options.timeout,
-            trust: options.trust,
-            max_pending: options.max_pending.max(1),
+            timeout,
+            trust,
+            max_pending: max_pending.max(1),
             claim: Mutex::new(()),
         })
     }
@@ -199,10 +213,11 @@ impl Gate {
         let lifetime = MAX_SESSION_LIFETIME.as_millis() as i64;
         // Both: at most 10 minutes after the write, and at most 10 minutes from now. A file
         // stamped in the future cannot stretch the second.
-        if written > now + CLOCK_SLACK.as_millis() as i64 {
+        if written > now.saturating_add(CLOCK_SLACK.as_millis() as i64) {
             return Err(Refused::NoSession("modified in the future"));
         }
-        if expires_at > written + lifetime || expires_at > now + lifetime {
+        if expires_at > written.saturating_add(lifetime) || expires_at > now.saturating_add(lifetime)
+        {
             return Err(Refused::TooLong);
         }
         // One token, one session: the file must be gone before the peer is let in.
@@ -229,6 +244,12 @@ fn read_session(path: &Path, trust: Trust) -> Result<Session, Refused> {
     owner::check_file(&file, &meta, trust).map_err(Refused::NoSession)?;
     if let Some(folder) = path.parent() {
         owner::check_folder(folder, trust).map_err(Refused::NoSession)?;
+        // Windows: whoever may write the folder above `remote` could swap `remote` itself, so
+        // `{updater}` is held to the same rule.
+        #[cfg(windows)]
+        if let Some(updater) = folder.parent() {
+            owner::check_folder(updater, trust).map_err(Refused::NoSession)?;
+        }
     }
     if meta.len() > MAX_FILE_LEN {
         return Err(Refused::NoSession("too large"));
@@ -307,9 +328,11 @@ fn parse_sha256_hex(s: &str) -> Option<[u8; 32]> {
 }
 
 fn system_time_ms(t: SystemTime) -> i64 {
+    // Saturating: a file's time is the one number here that someone else sets.
+    let ms = |d: Duration| i64::try_from(d.as_millis()).unwrap_or(i64::MAX);
     match t.duration_since(UNIX_EPOCH) {
-        Ok(d) => d.as_millis() as i64,
-        Err(e) => -(e.duration().as_millis() as i64),
+        Ok(d) => ms(d),
+        Err(e) => ms(e.duration()).checked_neg().unwrap_or(i64::MIN),
     }
 }
 
