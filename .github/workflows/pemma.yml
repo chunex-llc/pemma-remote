@@ -482,13 +482,19 @@ jobs:
             $out = Join-Path $env:RUNNER_TEMP "noelev-$($cmd.TrimStart('-')).txt"
             $bat = Join-Path $env:RUNNER_TEMP "noelev-$($cmd.TrimStart('-')).cmd"
             Remove-Item $out -ErrorAction SilentlyContinue
-            Set-Content -Path $bat -Encoding ASCII -Value "@echo off`r`nstart `"`" /wait `"$exe`" $cmd > `"$out`" 2>&1`r`necho exit=%errorlevel% >> `"$out`""
+            Set-Content -Path $bat -Encoding ASCII -Value "@echo off`r`nwhoami /groups > `"$out`" 2>&1`r`nstart `"`" /wait `"$exe`" $cmd >> `"$out`" 2>&1`r`necho exit=%errorlevel% >> `"$out`""
             & runas.exe /trustlevel:0x20000 "cmd.exe /c $bat" 2>&1 | Out-String | Write-Host
-            $deadline = (Get-Date).AddSeconds(40)
+            $deadline = (Get-Date).AddSeconds(60)
             while ((Get-Date) -lt $deadline -and -not ((Test-Path $out) -and (Select-String -Path $out -Pattern '^exit=' -Quiet))) { Start-Sleep -Seconds 2 }
             if (-not (Test-Path $out)) { Write-Host "NOT TESTED: this runner cannot drop its elevation for $cmd"; continue }
             $text = Get-Content $out -Raw
-            Write-Host "$cmd without elevation: $text"
+            Write-Host "---- $cmd without elevation:`n$text"
+            if ($text -match 'High Mandatory Level') {
+              Write-Host "NOT TESTED: runas /trustlevel did not drop the elevation on this runner"
+              # Whatever the command did while elevated is undone.
+              & $exe --uninstall-service | Out-String | Write-Host
+              continue
+            }
             # Exit code 5 (access denied) is "not elevated", before anything else is done.
             if ($text -notmatch 'exit=5') { throw "$cmd did not refuse with 5 without elevation: $text" }
             if (Test-Path "$env:ProgramData\PemmaSupportRemote") { throw "$cmd touched the disk without elevation" }
