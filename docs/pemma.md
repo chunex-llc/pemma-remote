@@ -269,6 +269,11 @@ product name, `\\.\pipe\Pemma Support\query_cm`.
   line), a link to the source (`https://github.com/chunex-llc/pemma-remote`) and to the licence text
   (`LICENCE` in the repository). `LICENCE` and upstream's notices are unchanged.
 
+Screenshots of the three views are in `docs/screens/` (`small-window.png`, `about.png`, `banner.png`).
+They are the Flutter widgets rendered to PNG by `flutter test test/pemma_screens_test.dart
+--update-goldens` (on Linux, with the Material fonts), at the size of their windows, **without the
+operating system's window frame**: they show the content, not a screenshot of the running program.
+
 ## One file per platform
 
 The release is one self-contained program per OS and CPU: the updater allows at most 16 files per
