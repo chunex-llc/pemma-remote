@@ -442,6 +442,15 @@ mod tests {
     }
 
     #[test]
+    fn the_product_is_named_pemma_support_and_the_version_is_the_cargo_one() {
+        assert_eq!(PRODUCT_NAME, "Pemma Support");
+        // One place: the program reads its version from the root Cargo.toml.
+        assert_eq!(crate::VERSION, env!("CARGO_PKG_VERSION"));
+        let parts: Vec<&str> = crate::VERSION.split('.').collect();
+        assert_eq!(parts.len(), 3);
+    }
+
+    #[test]
     fn voice_call_and_audio_are_not_allowed_in_a_remote_session() {
         use base::message_proto::{message::Union, AudioFrame, Message, VoiceCallRequest};
         let mut call = Message::new();
