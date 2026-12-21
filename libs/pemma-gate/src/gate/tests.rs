@@ -537,11 +537,25 @@ mod windows_owner {
         p.to_str().unwrap().to_owned()
     }
 
+    /// icacls leaves an explicit full-control entry for the account that ran it (the runner's
+    /// administrator), which is rightly refused: remove it, leaving SYSTEM and Administrators (the
+    /// test process holds the latter).
+    fn strip_current_user(path: &Path) {
+        let who = format!(
+            "{}\\{}",
+            std::env::var("USERDOMAIN").unwrap_or_default(),
+            std::env::var("USERNAME").unwrap_or_default()
+        );
+        // Fine if there is no such entry.
+        let _ = Command::new("icacls").arg(path).args(["/remove:g", &who]).output();
+    }
+
     /// A folder only SYSTEM and Administrators can change; everyone else reads.
     fn protected_folder() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let p = s(dir.path());
         icacls(&[&p, "/inheritance:r", "/grant:r", &format!("{SYSTEM}:(OI)(CI)F"), &format!("{ADMINS}:(OI)(CI)F"), &format!("{USERS}:(OI)(CI)RX")]);
+        strip_current_user(dir.path());
         dir
     }
 
@@ -550,6 +564,7 @@ mod windows_owner {
         std::fs::write(&path, "{}").unwrap();
         let p = s(&path);
         icacls(&[&p, "/inheritance:r", "/grant:r", &format!("{SYSTEM}:F"), &format!("{ADMINS}:F"), &format!("{USERS}:R")]);
+        strip_current_user(&path);
         path
     }
 
@@ -675,10 +690,12 @@ mod windows_owner {
         let remote = root.path().join("remote");
         std::fs::create_dir(&remote).unwrap();
         icacls(&[&s(&remote), "/inheritance:r", "/grant:r", &format!("{SYSTEM}:(OI)(CI)F"), &format!("{ADMINS}:(OI)(CI)F")]);
+        strip_current_user(&remote);
         let path = remote.join("session.json");
         let now = SystemTime::now();
         std::fs::write(&path, session_json(&TOKEN, now + Duration::from_secs(300))).unwrap();
         icacls(&[&s(&path), "/inheritance:r", "/grant:r", &format!("{SYSTEM}:F"), &format!("{ADMINS}:F")]);
+        strip_current_user(&path);
         let owners_trusted = {
             let f = std::fs::File::open(&path).unwrap();
             let d = open_folder(&remote).unwrap();
