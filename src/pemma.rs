@@ -19,14 +19,12 @@ use crate::server::{create_tcp_connection, new as new_server, ConnectionMeta, Se
 pub async fn run() -> ! {
     crate::server::check_zombie();
     let server = new_server();
-    let on_stream = move |stream: std::net::TcpStream| -> bool {
+    // `receive` hands over a socket already made non-blocking and registered with tokio.
+    let on_stream = move |stream: hbb_common::tokio::net::TcpStream| -> bool {
         let server = server.clone();
         hbb_common::tokio::spawn(async move {
             let addr = stream.peer_addr().unwrap_or(pemma_gate::LISTEN_ADDR);
-            match hbb_common::tokio::net::TcpStream::from_std(stream) {
-                Ok(stream) => admitted(server, stream, addr).await,
-                Err(err) => log::warn!("Pemma Support: cannot use the handed-over socket: {}", err),
-            }
+            admitted(server, stream, addr).await
         });
         false
     };
@@ -157,9 +155,13 @@ where
                     stop_host(&mut host, &registry);
                 }
                 if let Some(child) = host.as_mut() {
-                    if let Ok(Some(_)) = child.try_wait() {
-                        host = None;
+                    if has_exited(child) {
+                        // Forget it before it is reaped: until then its id is still reserved, and
+                        // after it, a new process could be given the same one.
                         registry.clear();
+                        if let Some(mut gone) = host.take() {
+                            gone.wait().ok();
+                        }
                     }
                 }
                 if host.is_none() && !user.is_empty() {
@@ -181,6 +183,31 @@ where
     if let Err(err) = launcher {
         log::error!("Pemma Support: cannot start the host launcher: {}", err);
     }
+}
+
+/// Whether the child has exited, without reaping it (`WNOWAIT`): its process id stays reserved
+/// until the caller waits for it.
+#[cfg(unix)]
+fn has_exited(child: &std::process::Child) -> bool {
+    use hbb_common::libc;
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            child.id() as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if rc != 0 {
+        // Cannot tell: treat it as gone, which only ever costs a relaunch.
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    let pid = unsafe { info.si_pid() };
+    #[cfg(not(target_os = "linux"))]
+    let pid = info.si_pid;
+    pid != 0
 }
 
 #[cfg(unix)]
@@ -325,6 +352,32 @@ mod tests {
         assert!(switch_allowed("audio", false));
         assert!(switch_allowed("keyboard", true));
         assert!(switch_allowed("file", true));
+    }
+
+    /// The host's exit is seen without reaping it, so its id stays reserved until the registry
+    /// has been cleared.
+    #[cfg(unix)]
+    #[test]
+    fn an_exited_host_is_seen_without_being_reaped() {
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let mut seen = false;
+        for _ in 0..200 {
+            if super::has_exited(&child) {
+                seen = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(seen, "the exit is noticed");
+        // Still there to wait for: it was not reaped by looking.
+        assert!(child.try_wait().unwrap().is_some());
+        let mut running = std::process::Command::new("sleep").arg("5").spawn().unwrap();
+        assert!(!super::has_exited(&running));
+        running.kill().ok();
+        running.wait().ok();
     }
 
     #[test]

@@ -216,7 +216,13 @@ fn recvmsg_fd(socket: RawFd) -> io::Result<Option<RawFd>> {
     msg.msg_iovlen = 1;
     msg.msg_control = control.as_mut_ptr() as *mut libc::c_void;
     msg.msg_controllen = space as _;
-    let received = unsafe { libc::recvmsg(socket, &mut msg, 0) };
+    // Linux sets close-on-exec atomically; macOS has no such flag, so it is set right after
+    // (a window in which a process spawned by another thread could inherit it).
+    #[cfg(target_os = "linux")]
+    let flags = libc::MSG_CMSG_CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    let flags = 0;
+    let received = unsafe { libc::recvmsg(socket, &mut msg, flags) };
     if received < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -265,7 +271,7 @@ fn recvmsg_fd(socket: RawFd) -> io::Result<Option<RawFd>> {
 /// `server_uid` is the uid the service must run as (0 in production).
 pub async fn receive<F>(path: &Path, server_uid: u32, mut on_stream: F)
 where
-    F: FnMut(std::net::TcpStream) -> bool,
+    F: FnMut(tokio::net::TcpStream) -> bool,
 {
     loop {
         match UnixStream::connect(path).await {
@@ -286,7 +292,7 @@ where
 /// Returns true if `on_stream` asked to stop.
 async fn receive_from<F>(socket: &UnixStream, on_stream: &mut F) -> bool
 where
-    F: FnMut(std::net::TcpStream) -> bool,
+    F: FnMut(tokio::net::TcpStream) -> bool,
 {
     loop {
         if socket.readable().await.is_err() {
@@ -295,6 +301,18 @@ where
         match socket.try_io(Interest::READABLE, || recvmsg_fd(socket.as_raw_fd())) {
             Ok(Some(fd)) => {
                 let stream = unsafe { std::net::TcpStream::from_raw_fd(fd) };
+                // The socket was non-blocking in the service and stays so, but say it: tokio
+                // needs it, and a descriptor from elsewhere is not taken on trust.
+                let stream = match stream
+                    .set_nonblocking(true)
+                    .and_then(|_| tokio::net::TcpStream::from_std(stream))
+                {
+                    Ok(stream) => stream,
+                    Err(err) => {
+                        log::warn!("host: cannot use the handed-over socket: {}", err);
+                        continue;
+                    }
+                };
                 if on_stream(stream) {
                     return true;
                 }

@@ -34,7 +34,7 @@ fn start_host(
     socket: PathBuf,
 ) -> (
     tokio::task::JoinHandle<()>,
-    tokio::sync::mpsc::UnboundedReceiver<std::net::TcpStream>,
+    tokio::sync::mpsc::UnboundedReceiver<TcpStream>,
 ) {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let task = tokio::spawn(async move {
@@ -91,7 +91,7 @@ async fn an_admitted_socket_reaches_the_launched_host_and_works_there() {
     let session = session_for(dir.path(), &token);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(serve_in_service(listener, test_gate(session.clone()), link));
+    tokio::spawn(serve_in_service(listener, test_gate(session.clone()), LinkSlot::with(link)));
 
     let mut client = TcpStream::connect(addr).await.unwrap();
     let mut first = crate::MAGIC.to_vec();
@@ -99,13 +99,12 @@ async fn an_admitted_socket_reaches_the_launched_host_and_works_there() {
     first.extend_from_slice(b"hello");
     client.write_all(&first).await.unwrap();
 
-    let std_stream = tokio::time::timeout(Duration::from_secs(10), handed.recv())
+    let mut at_host = tokio::time::timeout(Duration::from_secs(10), handed.recv())
         .await
         .expect("the host is handed the admitted socket")
         .unwrap();
     assert!(!session.exists(), "the file was deleted by the service, before the handoff");
     // The host continues from "admitted": the token frame is gone, what follows is there.
-    let mut at_host = TcpStream::from_std(std_stream).unwrap();
     let mut hello = [0u8; 5];
     at_host.read_exact(&mut hello).await.unwrap();
     assert_eq!(&hello, b"hello");

@@ -187,16 +187,79 @@ fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// The service's listener: admitted connections are handed to the launched host over `link`.
-/// Never returns. The connection is held up to [`HOLD`] for a host that is being relaunched, then
-/// closed.
-pub async fn serve_in_service(listener: TcpListener, gate: Arc<Gate>, link: Arc<ServiceLink>) {
+/// The handoff link, once it exists. The listener does not wait for it: the loopback port is bound
+/// first and kept whatever happens to the endpoint (a squatted pipe name costs sessions, never the
+/// port), and the link is made, retrying, behind it.
+#[derive(Clone, Default)]
+pub struct LinkSlot(Arc<std::sync::Mutex<Option<Arc<ServiceLink>>>>);
+
+impl LinkSlot {
+    /// A slot that already holds `link`.
+    pub fn with(link: Arc<ServiceLink>) -> Self {
+        let slot = Self::default();
+        slot.set(link);
+        slot
+    }
+
+    fn set(&self, link: Arc<ServiceLink>) {
+        *self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(link);
+    }
+
+    fn get(&self) -> Option<Arc<ServiceLink>> {
+        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
+    }
+}
+
+/// Makes the link with `bind`, retrying every `every` until it works, and puts it in `slot`.
+async fn fill_slot<F>(slot: LinkSlot, mut bind: F, every: Duration)
+where
+    F: FnMut() -> std::io::Result<Arc<ServiceLink>>,
+{
+    loop {
+        match bind() {
+            Ok(link) => {
+                slot.set(link);
+                return;
+            }
+            Err(err) => {
+                log::error!("cannot serve the handoff endpoint: {}", err);
+                tokio::time::sleep(every).await;
+            }
+        }
+    }
+}
+
+/// The service's listener: admitted connections are handed to the launched host over the link in
+/// `slot`. Never returns. The connection is held up to [`HOLD`] for a host that is being relaunched
+/// (or for the link itself, if it is not made yet), then closed without a word.
+pub async fn serve_in_service(listener: TcpListener, gate: Arc<Gate>, slot: LinkSlot) {
+    serve_in_service_holding(listener, gate, slot, HOLD).await
+}
+
+async fn serve_in_service_holding(
+    listener: TcpListener,
+    gate: Arc<Gate>,
+    slot: LinkSlot,
+    hold: Duration,
+) {
     serve(listener, gate, move |stream, addr| {
-        let link = link.clone();
+        let slot = slot.clone();
         async move {
+            let deadline = std::time::Instant::now() + hold;
+            let link = loop {
+                if let Some(link) = slot.get() {
+                    break link;
+                }
+                if std::time::Instant::now() >= deadline {
+                    log::warn!("session from {} dropped: the handoff endpoint is not up", addr);
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            };
             // The stream is the service's until the host has it: on failure it is dropped here,
             // which closes the connection without a word.
-            if let Err(err) = link.deliver(stream, HOLD).await {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if let Err(err) = link.deliver(stream, left).await {
                 log::warn!("session from {} not handed to a host: {}", addr, err);
             }
         }
@@ -204,48 +267,151 @@ pub async fn serve_in_service(listener: TcpListener, gate: Arc<Gate>, link: Arc<
     .await
 }
 
-/// Runs the service side on Unix: binds the handoff socket at `socket` (retrying while it cannot
-/// be made), then the loopback listener behind the gate. `parent_of` names the launched process's
-/// direct children as acceptable too, for a launcher that runs the host through a wrapper.
+/// Runs the service side on Unix: binds the loopback listener behind the gate **first** and keeps
+/// it, then makes the handoff socket at `socket` behind it (retrying while it cannot be made).
+/// `parent_of` names the launched process's direct children as acceptable too, for a launcher that
+/// runs the host through a wrapper.
 #[cfg(unix)]
 pub async fn run_service(
     registry: Arc<HostRegistry>,
     socket: PathBuf,
     parent_of: Option<fn(u32) -> Option<u32>>,
 ) -> ! {
-    let link = loop {
-        match ServiceLink::bind(registry.clone(), &socket, parent_of) {
-            Ok(link) => break link,
-            Err(err) => {
-                log::error!("cannot serve the handoff socket {}: {}", socket.display(), err);
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-        }
-    };
     let listener = bind_loopback().await;
-    serve_in_service(listener, Gate::new(session_file()), link).await;
+    let slot = LinkSlot::default();
+    tokio::spawn(fill_slot(
+        slot.clone(),
+        move || ServiceLink::bind(registry.clone(), &socket, parent_of),
+        Duration::from_secs(1),
+    ));
+    serve_in_service(listener, Gate::new(session_file()), slot).await;
     loop {
         tokio::time::sleep(Duration::from_secs(3600)).await;
     }
 }
 
-/// Runs the service side on Windows: creates the handoff pipe (retrying while its name is taken),
-/// then the loopback listener behind the gate.
+/// Runs the service side on Windows: binds the loopback listener behind the gate **first** and
+/// keeps it, then creates the handoff pipe behind it. If the pipe name is taken, the port stays
+/// bound and the pipe is retried; sessions are dropped meanwhile, but the port is never left free.
 #[cfg(windows)]
 pub async fn run_service(registry: Arc<HostRegistry>) -> ! {
-    let link = loop {
-        match ServiceLink::bind(registry.clone(), PIPE_NAME) {
-            Ok(link) => break link,
-            Err(err) => {
-                log::error!("cannot serve the handoff pipe {}: {}", PIPE_NAME, err);
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-        }
-    };
     let listener = bind_loopback().await;
-    serve_in_service(listener, Gate::new(session_file()), link).await;
+    let slot = LinkSlot::default();
+    tokio::spawn(fill_slot(
+        slot.clone(),
+        move || ServiceLink::bind(registry.clone(), PIPE_NAME),
+        Duration::from_secs(1),
+    ));
+    serve_in_service(listener, Gate::new(session_file()), slot).await;
     loop {
         tokio::time::sleep(Duration::from_secs(3600)).await;
+    }
+}
+
+#[cfg(test)]
+mod slot_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn tcp_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).await.unwrap();
+        let (accepted, _) = listener.accept().await.unwrap();
+        (client, accepted)
+    }
+
+    #[tokio::test]
+    async fn the_listener_stays_bound_when_the_endpoint_cannot_be_made() {
+        // The endpoint is never made: a real token is admitted, then dropped after the hold,
+        // not answered; and the port stays held the whole time, so nobody else can take it.
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("updater").join("remote");
+        std::fs::create_dir_all(&folder).unwrap();
+        let token = [0x33u8; TOKEN_LEN];
+        let hash: String = Sha256::digest(token).iter().map(|b| format!("{:02x}", b)).collect();
+        let expires = chrono::DateTime::<chrono::Utc>::from(
+            std::time::SystemTime::now() + Duration::from_secs(300),
+        )
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let path = folder.join("session.json");
+        std::fs::write(
+            &path,
+            format!(r#"{{"sessionId":"rs_t","tokenSha256":"{hash}","expiresAt":"{expires}"}}"#),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let listener = bind_at("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let gate = Gate::with_options(
+            path.clone(),
+            GateOptions {
+                trust: Trust::current_user_for_tests(),
+                ..GateOptions::default()
+            },
+        );
+        tokio::spawn(serve_in_service_holding(
+            listener,
+            gate,
+            LinkSlot::default(),
+            Duration::from_millis(300),
+        ));
+        assert!(bind_at(addr).is_err(), "the port is held while the endpoint is down");
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let mut frame = MAGIC.to_vec();
+        frame.extend_from_slice(&token);
+        client.write_all(&frame).await.unwrap();
+        let mut buf = Vec::new();
+        let n = tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut buf))
+            .await
+            .expect("closed once the hold is over")
+            .unwrap_or(0);
+        assert_eq!(n, 0, "closed without a word");
+        assert!(!path.exists(), "the gate had admitted it: the token is spent");
+        assert!(bind_at(addr).is_err(), "still held");
+    }
+
+    #[tokio::test]
+    async fn the_endpoint_is_retried_until_it_can_be_made() {
+        let slot = LinkSlot::default();
+        let attempts = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let counted = attempts.clone();
+        let registry = HostRegistry::new();
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        let make = move || -> std::io::Result<Arc<ServiceLink>> {
+            if counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2 {
+                return Err(std::io::Error::new(std::io::ErrorKind::AddrInUse, "taken"));
+            }
+            ServiceLink::bind(registry.clone(), &dir.path().join("h.sock"), None)
+        };
+        #[cfg(windows)]
+        let make = move || -> std::io::Result<Arc<ServiceLink>> {
+            let _ = &dir;
+            if counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2 {
+                return Err(std::io::Error::new(std::io::ErrorKind::AddrInUse, "taken"));
+            }
+            ServiceLink::bind_with(
+                registry.clone(),
+                &format!(r"\\.\pipe\PemmaSupport-slot-{}", std::process::id()),
+                true,
+            )
+        };
+        tokio::spawn(fill_slot(slot.clone(), make, Duration::from_millis(50)));
+        for _ in 0..100 {
+            if slot.get().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(slot.get().is_some(), "the link is made once the name is free");
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
+        let _ = tcp_pair().await;
     }
 }
 

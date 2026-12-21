@@ -40,7 +40,7 @@ fn start_host(
     server_is_us: bool,
 ) -> (
     tokio::task::JoinHandle<()>,
-    tokio::sync::mpsc::UnboundedReceiver<std::net::TcpStream>,
+    tokio::sync::mpsc::UnboundedReceiver<TcpStream>,
 ) {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let task = tokio::spawn(async move {
@@ -69,12 +69,11 @@ async fn an_admitted_socket_reaches_the_launched_host_and_works_there() {
     let (mut client, accepted) = tcp_pair().await;
     client.write_all(b"hello").await.unwrap();
     link.deliver(accepted, Duration::from_secs(10)).await.expect("handed over");
-    let std_stream = tokio::time::timeout(Duration::from_secs(10), handed.recv())
+    // The production path: `receive` makes the socket non-blocking and registers it with tokio.
+    let mut at_host = tokio::time::timeout(Duration::from_secs(10), handed.recv())
         .await
         .expect("the host is handed the socket")
         .unwrap();
-    std_stream.set_nonblocking(true).unwrap();
-    let mut at_host = TcpStream::from_std(std_stream).unwrap();
     let mut hello = [0u8; 5];
     at_host.read_exact(&mut hello).await.unwrap();
     assert_eq!(&hello, b"hello");

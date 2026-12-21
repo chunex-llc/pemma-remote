@@ -27,6 +27,9 @@ use winapi::um::winsock2::{
 
 use crate::registry::HostRegistry;
 
+/// `WSA_FLAG_NO_HANDLE_INHERIT` (winsock2.h).
+const WSA_FLAG_NO_HANDLE_INHERIT: DWORD = 0x80;
+
 /// How long an admitted connection waits for the host to be there (a relaunch in progress).
 pub const HOLD: Duration = Duration::from_secs(5);
 /// How long the host has to answer that it took the socket.
@@ -241,7 +244,7 @@ async fn send_socket(link: &mut ActiveLink, stream: &std::net::TcpStream) -> io:
 pub async fn receive<V, F>(name: &str, verify_server: V, mut on_stream: F)
 where
     V: Fn(u32) -> bool,
-    F: FnMut(std::net::TcpStream) -> bool,
+    F: FnMut(tokio::net::TcpStream) -> bool,
 {
     loop {
         match ClientOptions::new().open(name) {
@@ -263,7 +266,7 @@ where
 /// Returns true if `on_stream` asked to stop.
 async fn receive_from<F>(pipe: &mut NamedPipeClient, on_stream: &mut F) -> bool
 where
-    F: FnMut(std::net::TcpStream) -> bool,
+    F: FnMut(tokio::net::TcpStream) -> bool,
 {
     loop {
         let mut info: WSAPROTOCOL_INFOW = unsafe { zeroed() };
@@ -279,7 +282,8 @@ where
                 FROM_PROTOCOL_INFO,
                 &mut info,
                 0,
-                WSA_FLAG_OVERLAPPED,
+                // Not inheritable: a process the SYSTEM host starts must not get the admitted socket.
+                WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT,
             )
         };
         if socket == INVALID_SOCKET {
@@ -290,6 +294,20 @@ where
             continue;
         }
         let stream = unsafe { std::net::TcpStream::from_raw_socket(socket as _) };
+        // A duplicated socket is blocking; tokio needs it not to be.
+        let stream = match stream
+            .set_nonblocking(true)
+            .and_then(|_| tokio::net::TcpStream::from_std(stream))
+        {
+            Ok(stream) => stream,
+            Err(err) => {
+                log::warn!("host: cannot use the handed-over socket: {}", err);
+                if pipe.write_all(&[0u8]).await.is_err() {
+                    return false;
+                }
+                continue;
+            }
+        };
         if pipe.write_all(&[1u8]).await.is_err() {
             return false;
         }

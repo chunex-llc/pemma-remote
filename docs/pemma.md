@@ -21,12 +21,21 @@ The host listens on `127.0.0.1:21118` and on nothing else that accepts remote co
 other network address and makes no outbound connection (see *No network* below).
 
 The **long-lived privileged service** owns the one listener and the token gate: the Windows service
-process (LocalSystem), or the root LaunchDaemon on macOS. It binds the port once, when it starts, and
-does not release it for as long as it runs. On Windows the socket is bound with `SO_EXCLUSIVEADDRUSE`,
-so no other process can bind the port while the service holds it. The per-session host (`--server`)
-does not listen at all, so relaunching it when the console session changes never frees the port. A
-`--server` that a user started by hand has no listener to offer and, because the service did not
-launch it, is never given a connection.
+process (LocalSystem), or the root LaunchDaemon on macOS. It binds the port when it starts, **before**
+it makes the handoff endpoint, and does not release it for as long as it runs. On Windows the socket is
+bound with `SO_EXCLUSIVEADDRUSE`, so no other process can bind the port while the service holds it. The
+per-session host (`--server`) does not listen at all, so relaunching it when the console session changes
+never frees the port. A `--server` that a user started by hand has no listener to offer and, because the
+service did not launch it, is never given a connection.
+
+If the handoff endpoint cannot be made (another process took the pipe name or the socket path), the
+service keeps the port and keeps retrying the endpoint; admitted connections are dropped meanwhile, so a
+squatted name costs sessions but never frees the port.
+
+**This closes the gap only while the service runs.** Across a service restart (an update, a crash, a stop
+and start) the port is free for a moment, and a standard user looping a bind of `127.0.0.1:21118` can win
+it; the new service's exclusive bind then retries for as long as that user holds it. So the agent's check
+of who is listening, below, is a **required** defence, not an extra one.
 
 ### How an admitted connection reaches the host
 
@@ -75,9 +84,9 @@ serving that connection is the Pemma Support remote service running as LocalSyst
 
 The token is a one-time secret: a process that is not the service must never receive it.
 
-The service-held listener closes the relaunch gap, so a standard user can no longer take the port. This
-check stays as a second defence (and against a service that is not the real one). On macOS the owning
-process's uid must be 0.
+Because a service restart leaves the port free for a moment, this check is what keeps a token away from
+a process that took it then: **the agent must make it on every connection, every time**. On macOS the
+owning process's uid must be 0.
 
 ## The token frame (what a viewer sends first)
 
@@ -132,11 +141,17 @@ A connection is admitted only when all of these hold; the file is read again for
   sharing from before the file is opened until it has been deleted**, so neither can be renamed away in
   between, and the folder checks are made on those same handles.
   The updater must therefore create `{updater}`, `remote` and the file as SYSTEM, with protected
-  permissions (inheritance removed; SYSTEM and Administrators full control, others at most read). A
+  permissions (inheritance removed; SYSTEM and Administrators full control). **Standard users should
+  have no access to `remote` and to the file at all, read included**: the file holds a token hash and the
+  session's expiry, and read access is not needed. The gate does not need Users to be able to read it,
+  and it refuses write rights only. A
   folder that inherits `%ProgramData%`'s permissions lets standard users create files in it and is
   refused. **If `{updater}` or `remote` already exists and the updater does not own it, the updater must
   rename it away and create a fresh one; it must never take ownership of it, or change its permissions,
-  in place** (a user who pre-created it may hold handles or hard links into it);
+  in place** (a user who pre-created it may hold handles or hard links into it). While the gate reads a
+  session it holds `{updater}` and `remote` open without delete sharing, so an updater that replaces the
+  file or renames a folder in that instant gets a sharing violation: **it must retry** (a few times over
+  a second) rather than treat it as a failure;
 - the frame's SHA-256 equals `tokenSha256` (compared in constant time);
 - the time now is before `expiresAt`;
 - `expiresAt` is at most 10 minutes after the file was **written**, taken as the file's last-modified
@@ -188,10 +203,21 @@ URL is dropped, so the connection window never fetches one.
 - **Windows and macOS have never run this on a real machine.** The handoff and the pipe and DACL checks
   are compiled, and tested where a CI runner can, but a real service-launches-host-hands-a-socket
   session on a Windows or macOS PC has not been seen.
-- macOS: the daemon launches the host itself with `launchctl asuser <uid>`, so the installer must not
-  also install a LaunchAgent that starts `--server` (a second host would find the per-user IPC taken and
-  exit). Whether a screen-recording permission granted to the app is honoured for a host started this
-  way is for the installer slice to settle on a real Mac.
+- macOS: the daemon launches the host itself with `launchctl asuser <uid> <program> --server` and
+  hands sessions only to that process (or its direct child). A host started any other way, including by
+  a LaunchAgent, is refused at the handoff socket and never receives a session, so the installer should
+  not install a LaunchAgent that starts `--server`: it would be a second, idle host. Two things must be
+  **confirmed on a real Mac** (`ps -o pid,ppid,uid,command -ax | grep -- --server`):
+  - `launchctl asuser` runs the command with the *caller's* uid, so the host is expected to run as
+    **root** (uid 0) inside the user's session, as it did when RustDesk used this call. Whether such a
+    host gets the screen-recording and accessibility permissions it needs is for the installer slice to
+    settle.
+  - Whether `launchctl` **execs** the command (the host has the pid the daemon holds) or **forks** it
+    and stays as the parent (the host is a direct child, and is accepted as such). If instead `launchctl`
+    starts the host and **exits**, the host is re-parented to `launchd`, the daemon sees its child gone
+    and relaunches in a loop, and no host is ever accepted. The launcher would then have to change to
+    something that stays the host's parent or reports its pid, for example a small root helper that
+    joins the user's session and executes `--server`.
 - Connections that are still open when the service restarts can keep the exclusive bind from succeeding
   for several minutes (they linger in TIME_WAIT-like states) and so delay the new service's listener; the
   retry loop keeps trying every second.
@@ -199,10 +225,11 @@ URL is dropped, so the connection window never fetches one.
 ## The connection manager's pipe
 
 Before the host uses the connection manager's pipe (`\\.\pipe\RustDesk\query_cm`) it asks who serves it
-(`GetNamedPipeServerProcessId`): the process must run as SYSTEM or as the user of the session the
-service is serving (a token SID comparison), and must be this program's image. A pipe served by any
-other account or program is treated as no connection manager at all: nothing is sent to it and nothing
-it says is read.
+(`GetNamedPipeServerProcessId`): the process must run as SYSTEM or as the user logged on to the session
+the **host process itself runs in** (a token SID comparison against that session's user), and must be
+this program's image. A pipe served by any other account or program is treated as no connection manager
+at all: nothing is sent to it and nothing it says is read. On macOS the connection manager's socket must
+be served by uid 0 or the console user (`getpeereid`) before it is used.
 
 ## Cut points in upstream files
 

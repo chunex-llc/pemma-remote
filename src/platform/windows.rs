@@ -2716,17 +2716,17 @@ pub fn is_process_running_as_system(process_id: DWORD) -> ResultType<bool> {
     }
 }
 
-/// Whether process `process_id` runs as LocalSystem or as the user logged on to the session the
-/// service is serving. A pipe served by anyone else is not the connection manager.
+/// Whether process `process_id` runs as LocalSystem or as the user logged on to the session this
+/// process runs in (the host runs in the session it serves). A pipe served by anyone else is not
+/// the connection manager.
 pub fn is_process_system_or_console_user(process_id: DWORD) -> ResultType<bool> {
     if is_process_running_as_system(process_id)? {
         return Ok(true);
     }
     unsafe {
-        let session = get_current_session(share_rdp());
-        if session == u32::MAX {
-            bail!("There is no active session");
-        }
+        let Some(session) = get_current_process_session_id() else {
+            bail!("Failed to read this process's session");
+        };
         let console_token = get_user_token(session, true);
         if console_token.is_null() {
             bail!("Failed to read the user of session {}", session);
