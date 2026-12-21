@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/pemma/pemma_viewer.dart';
 import 'package:provider/provider.dart';
 
 import 'package:flutter_hbb/desktop/pages/terminal_tab_page.dart';
@@ -18,8 +19,11 @@ class DesktopTerminalScreen extends StatelessWidget {
       ],
       child: Scaffold(
         backgroundColor: isLinux ? Colors.transparent : null,
-        body: TerminalTabPage(
-          params: params,
+        body: PemmaViewerGuard(
+          id: params['id'] as String?,
+          child: TerminalTabPage(
+            params: params,
+          ),
         ),
       ),
     );

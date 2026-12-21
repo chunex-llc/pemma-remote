@@ -542,10 +542,20 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
             }
         }
         let (tx_log, mut rx_log) = mpsc::unbounded_channel::<String>();
+        // Pemma Support: the banner's heartbeat to the host, sent while its window is running.
+        let mut beat = crate::rustdesk_interval(time::interval(Duration::from_secs(1)));
 
         self.running = false;
         loop {
             tokio::select! {
+                _ = beat.tick() => {
+                    if crate::pemma::banner_ui_alive() {
+                        if let Err(err) = self.stream.send(&Data::PemmaBeat).await {
+                            log::info!("cm ipc connection closed: {}", err);
+                            break;
+                        }
+                    }
+                }
                 res = self.stream.next() => {
                     match res {
                         Err(err) => {

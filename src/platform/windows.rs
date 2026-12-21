@@ -1457,59 +1457,6 @@ fn get_default_install_path() -> String {
     format!("{}\\{}", pf, crate::get_app_name())
 }
 
-pub fn check_update_broker_process() -> ResultType<()> {
-    let process_exe = win_topmost_window::INJECTED_PROCESS_EXE;
-    let origin_process_exe = win_topmost_window::ORIGIN_PROCESS_EXE;
-
-    let exe_file = std::env::current_exe()?;
-    let Some(cur_dir) = exe_file.parent() else {
-        bail!("Cannot get parent of current exe file");
-    };
-    let cur_exe = cur_dir.join(process_exe);
-
-    // Force update broker exe if failed to check modified time.
-    if cur_exe.exists() {
-        let ori_modified = fs::metadata(origin_process_exe)?.modified()?;
-        if let Ok(metadata) = fs::metadata(&cur_exe) {
-            if let Ok(cur_modified) = metadata.modified() {
-                if cur_modified == ori_modified {
-                    return Ok(());
-                } else {
-                    log::info!(
-                        "broker process updated, modify time from {:?} to {:?}",
-                        cur_modified,
-                        ori_modified
-                    );
-                }
-            }
-        }
-    }
-
-    // Pemma Support: the copy is made here, directly. Upstream wrote a batch file and ran it
-    // elevated (a UAC prompt), which is never done here (and its check on the application name
-    // refuses "Pemma Support", so the broker was never copied). The host that needs the broker runs
-    // as SYSTEM from the protected folder, which is where the copy goes; anything that cannot write
-    // there gets the error and privacy mode is not started.
-    kill_broker_and_wait();
-    fs::copy(origin_process_exe, &cur_exe).map_err(|e| {
-        anyhow!(
-            "cannot copy {} to {}: {}",
-            origin_process_exe,
-            cur_exe.display(),
-            e
-        )
-    })?;
-    Ok(())
-}
-
-/// Ends a running privacy-mode broker, by the system's own `taskkill`, and waits for it.
-fn kill_broker_and_wait() {
-    allow_err!(std::process::Command::new(pemma_gate::install::system32("taskkill.exe"))
-        .args(["/F", "/IM", WIN_TOPMOST_INJECTED_PROCESS_EXE])
-        .creation_flags(winapi::um::winbase::CREATE_NO_WINDOW)
-        .status());
-}
-
 fn get_install_info_with_subkey(subkey: String) -> (String, String, String, String) {
     // Pemma Support: the program runs from the folder it unpacked into; that is its install.
     if let Some((dir, exe)) = crate::pemma::installed_location() {

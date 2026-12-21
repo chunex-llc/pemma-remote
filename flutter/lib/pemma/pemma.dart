@@ -144,6 +144,9 @@ class _PemmaBannerPageState extends State<PemmaBannerPage> with WindowListener {
     if (_keeping) return;
     _keeping = true;
     try {
+      // Tell the banner process the window is running: it vouches for the window to the host, and
+      // the host ends the session if the banner goes quiet.
+      bind.pemmaBannerBeat();
       if (!await windowManager.isVisible()) await windowManager.show();
       if (await windowManager.isMinimized()) await windowManager.restore();
       final bounds = await windowManager.getBounds();

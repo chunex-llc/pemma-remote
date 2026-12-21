@@ -12,7 +12,7 @@ build = "build.rs"
 brotli = "3.4"
 dirs = "5.0"
 md5 = "0.7"
-winapi = { version = "0.3", features = ["winbase", "libloaderapi", "wincon", "processenv", "handleapi", "processthreadsapi", "synchapi", "tlhelp32", "winnt", "minwindef"] }
+winapi = { version = "0.3", features = ["winbase", "libloaderapi", "wincon", "processenv", "handleapi", "processthreadsapi", "synchapi", "tlhelp32", "winnt", "minwindef", "winreg", "winerror"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 pemma-gate = { path = "../pemma-gate" }

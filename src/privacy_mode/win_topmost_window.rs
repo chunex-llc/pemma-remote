@@ -193,12 +193,10 @@ impl PrivacyModeImpl {
             return Ok(());
         }
 
-        log::info!("Start privacy mode window broker, check_update_broker_process");
-        if let Err(e) = crate::platform::windows::check_update_broker_process() {
-            log::warn!(
-                "Failed to check update broker process. Privacy mode may not work properly. {}",
-                e
-            );
+        // Pemma Support: the broker copy that used to be made here (an elevated batch file, which
+        // is never run) is gone with privacy mode itself.
+        if !crate::pemma::PRIVACY_MODE_AVAILABLE {
+            bail!("Pemma Support has no privacy mode");
         }
 
         let exe_file = std::env::current_exe()?;

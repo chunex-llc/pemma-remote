@@ -42,7 +42,41 @@ pub fn refuse_elevation<T>(what: &str) -> hbb_common::ResultType<T> {
     hbb_common::bail!("Pemma Support never elevates itself ({})", what)
 }
 
-pub use pemma_gate::commands::{arguments_allowed, shows_a_window};
+pub use pemma_gate::commands::{is_viewer_launch, shows_a_window, viewer_may_run};
+
+/// When the banner's window last said it was running (the second counter of the process), for
+/// `banner_ui_alive`. Starts at zero: the window has until `BANNER_UI_STALE_SECS` to start.
+static BANNER_UI_BEAT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static BANNER_CLOCK: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+/// How long the banner's window may go without a beat before the process stops vouching for it.
+pub const BANNER_UI_STALE_SECS: u64 = 3;
+
+fn banner_clock_secs() -> u64 {
+    BANNER_CLOCK.get_or_init(std::time::Instant::now).elapsed().as_secs()
+}
+
+/// Called by the banner's window every second (through the bridge): it is running.
+pub fn banner_ui_beat() {
+    BANNER_UI_BEAT.store(banner_clock_secs(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the banner's window has beaten lately. The banner process sends its heartbeat to the
+/// host only while this is true, so a process that is suspended *or* whose window hangs goes silent
+/// and the host ends the session.
+pub fn banner_ui_alive() -> bool {
+    let now = banner_clock_secs();
+    now.saturating_sub(BANNER_UI_BEAT.load(std::sync::atomic::Ordering::Relaxed)) <= BANNER_UI_STALE_SECS
+}
+
+/// The commands this build acts on: the common list, plus the development service of a test build
+/// on Unix (which no shipped build has).
+pub fn arguments_allowed(args: &[String]) -> bool {
+    #[cfg(all(unix, feature = "pemma-dev-service"))]
+    let extra: &[&str] = &["--pemma-service"];
+    #[cfg(not(all(unix, feature = "pemma-dev-service")))]
+    let extra: &[&str] = &[];
+    pemma_gate::commands::arguments_allowed_with(args, extra)
+}
 
 /// Whether a privileged process (the service, the per-session host) may run from where this
 /// program is. On Windows the program runs from a folder it unpacked into, and that folder must be
@@ -345,8 +379,11 @@ async fn admitted(server: ServerPtr, stream: hbb_common::tokio::net::TcpStream, 
 /// decision to RustDesk, which is for the options that are not Pemma's to restrict.
 ///
 /// On: keyboard and mouse, clipboard, file transfer, terminal, and the controller's tools on an
-/// installed service (restart, recording, block input, privacy mode).
-/// Off: tunnels, camera, printer, audio.
+/// installed service (restart, recording).
+/// Off: tunnels, camera, printer, audio, **privacy mode and block input**. The salon must always be
+/// able to see the banner and press Disconnect, and neither belongs to what the tool is for
+/// (screen, input, clipboard, file transfer, terminal): privacy mode would hide the screen from the
+/// person at the PC, and block input would take their mouse and keyboard.
 pub fn permission(option: &str) -> Option<bool> {
     match option {
         keys::OPTION_ENABLE_KEYBOARD
@@ -354,10 +391,10 @@ pub fn permission(option: &str) -> Option<bool> {
         | keys::OPTION_ENABLE_FILE_TRANSFER
         | keys::OPTION_ENABLE_TERMINAL
         | keys::OPTION_ENABLE_REMOTE_RESTART
-        | keys::OPTION_ENABLE_RECORD_SESSION
-        | keys::OPTION_ENABLE_BLOCK_INPUT
-        | keys::OPTION_ENABLE_PRIVACY_MODE => Some(true),
-        keys::OPTION_ENABLE_TUNNEL
+        | keys::OPTION_ENABLE_RECORD_SESSION => Some(true),
+        keys::OPTION_ENABLE_BLOCK_INPUT
+        | keys::OPTION_ENABLE_PRIVACY_MODE
+        | keys::OPTION_ENABLE_TUNNEL
         | keys::OPTION_ENABLE_CAMERA
         | keys::OPTION_ENABLE_REMOTE_PRINTER
         | keys::OPTION_ENABLE_AUDIO => Some(false),
@@ -387,6 +424,8 @@ mod tests {
             keys::OPTION_ENABLE_CAMERA,
             keys::OPTION_ENABLE_REMOTE_PRINTER,
             keys::OPTION_ENABLE_AUDIO,
+            keys::OPTION_ENABLE_BLOCK_INPUT,
+            keys::OPTION_ENABLE_PRIVACY_MODE,
         ] {
             assert_eq!(permission(off), Some(false), "{off}");
         }
@@ -478,6 +517,39 @@ mod tests {
     }
 
     #[test]
+    fn privacy_mode_and_block_input_cannot_be_asked_for_or_switched_on() {
+        use base::message_proto::{
+            message::Union, misc, option_message::BoolOption, Message, Misc, OptionMessage,
+            TogglePrivacyMode,
+        };
+        let option = |f: &dyn Fn(&mut OptionMessage)| {
+            let mut o = OptionMessage::new();
+            f(&mut o);
+            let mut m = Misc::new();
+            m.union = Some(misc::Union::Option(o));
+            let mut msg = Message::new();
+            msg.union = Some(Union::Misc(m));
+            msg
+        };
+        assert!(!remote_message_allowed(&option(&|o| o.privacy_mode = BoolOption::Yes.into())));
+        assert!(!remote_message_allowed(&option(&|o| o.block_input = BoolOption::Yes.into())));
+        // Off, and an ordinary options message (quality, clipboard), are fine.
+        assert!(remote_message_allowed(&option(&|o| o.privacy_mode = BoolOption::No.into())));
+        assert!(remote_message_allowed(&option(&|o| o.block_input = BoolOption::No.into())));
+        assert!(remote_message_allowed(&option(&|o| o.disable_clipboard = BoolOption::Yes.into())));
+        let mut m = Misc::new();
+        m.union = Some(misc::Union::TogglePrivacyMode(TogglePrivacyMode::new()));
+        let mut toggle = Message::new();
+        toggle.union = Some(Union::Misc(m));
+        assert!(!remote_message_allowed(&toggle));
+        // The connection window cannot switch either on.
+        assert!(!switch_allowed("privacy_mode", true));
+        assert!(!switch_allowed("block_input", true));
+        assert!(switch_allowed("privacy_mode", false));
+        assert!(!PRIVACY_MODE_AVAILABLE);
+    }
+
+    #[test]
     fn voice_call_and_audio_are_not_allowed_in_a_remote_session() {
         use base::message_proto::{message::Union, AudioFrame, Message, VoiceCallRequest};
         let mut call = Message::new();
@@ -508,7 +580,10 @@ pub const GATE_IS_AUTHORISATION: bool = true;
 /// Messages of a remote-control session that are not Pemma's to allow:
 /// - voice call (the peer's microphone to this PC, with its accept prompt) and the audio it carries;
 /// - "switch sides", which makes this PC run `--connect` to an address the peer names and so dial
-///   out on the peer's say (the response half is refused with it).
+///   out on the peer's say (the response half is refused with it);
+/// - privacy mode and block input, asked for or switched on: they would hide the screen from, or
+///   take the mouse and keyboard of, the person at the PC (the banner and Disconnect must always be
+///   reachable).
 pub fn remote_message_allowed(msg: &base::message_proto::Message) -> bool {
     use base::message_proto::{message::Union, misc};
     match &msg.union {
@@ -516,13 +591,27 @@ pub fn remote_message_allowed(msg: &base::message_proto::Message) -> bool {
         | Some(Union::VoiceCallResponse(_))
         | Some(Union::AudioFrame(_))
         | Some(Union::SwitchSidesResponse(_)) => false,
-        Some(Union::Misc(m)) => !matches!(
-            m.union,
-            Some(misc::Union::SwitchSidesRequest(_)) | Some(misc::Union::SwitchBack(_))
-        ),
+        Some(Union::Misc(m)) => match &m.union {
+            Some(misc::Union::SwitchSidesRequest(_))
+            | Some(misc::Union::SwitchBack(_))
+            | Some(misc::Union::TogglePrivacyMode(_)) => false,
+            Some(misc::Union::Option(o)) => !asks_for_privacy_or_block(o),
+            _ => true,
+        },
         _ => true,
     }
 }
+
+/// Whether an options message switches privacy mode or block input on (off is harmless, and a
+/// viewer's ordinary options message leaves both unset).
+pub fn asks_for_privacy_or_block(o: &base::message_proto::OptionMessage) -> bool {
+    use base::message_proto::option_message::BoolOption;
+    o.privacy_mode.enum_value() == Ok(BoolOption::Yes)
+        || o.block_input.enum_value() == Ok(BoolOption::Yes)
+}
+
+/// Whether the host says it can do privacy mode: it cannot, so the viewer shows no such control.
+pub const PRIVACY_MODE_AVAILABLE: bool = false;
 
 /// The avatar a peer sends in its login. It reaches the connection window, which draws a
 /// `http(s)://` value by fetching it, so only an inline `data:` image is kept.
@@ -552,6 +641,8 @@ pub fn switch_allowed(name: &str, enabled: bool) -> bool {
         "camera" => keys::OPTION_ENABLE_CAMERA,
         "tunnel" => keys::OPTION_ENABLE_TUNNEL,
         "remote_printer" => keys::OPTION_ENABLE_REMOTE_PRINTER,
+        "block_input" => keys::OPTION_ENABLE_BLOCK_INPUT,
+        "privacy_mode" => keys::OPTION_ENABLE_PRIVACY_MODE,
         _ => return true,
     };
     permission(option) != Some(false)

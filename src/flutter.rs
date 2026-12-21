@@ -140,6 +140,14 @@ pub extern "C" fn rustdesk_core_main() -> bool {
     false
 }
 
+/// Whether this process is a staff viewer (Pemma Support). The windows the viewer makes are in the
+/// same process, so they ask this directly, before anything else is set up.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[no_mangle]
+pub extern "C" fn pemma_viewer_mode() -> bool {
+    crate::pemma_viewer::is_viewer_mode()
+}
+
 #[cfg(target_os = "macos")]
 #[no_mangle]
 pub extern "C" fn handle_applicationShouldOpenUntitledFile() {

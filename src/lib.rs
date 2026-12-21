@@ -15,6 +15,7 @@ mod server;
 pub use self::server::*;
 mod client;
 mod pemma;
+mod pemma_viewer;
 #[cfg(not(any(target_os = "ios")))]
 mod rendezvous_mediator;
 #[cfg(not(any(target_os = "ios")))]

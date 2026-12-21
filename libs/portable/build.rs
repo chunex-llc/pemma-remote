@@ -23,6 +23,14 @@ fn product_version() -> String {
 fn main() {
     println!("cargo:rerun-if-changed=../../Cargo.toml");
     println!("cargo:rustc-env=PEMMA_VERSION={}", product_version());
+    // Pemma Support: the libraries the file imports load from the system folder only (not from
+    // its own folder, which a user may be able to write). The linker records it in the file, so
+    // it holds before any of this program's code runs. (MSVC's linker only.)
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+    {
+        println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
+    }
     #[cfg(windows)]
     {
         use std::io::Write;

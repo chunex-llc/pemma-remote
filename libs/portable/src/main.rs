@@ -192,8 +192,6 @@ fn setup(
         }
     }
     write_meta(&dir, ts, &metadata_paths);
-    #[cfg(windows)]
-    win::copy_runtime_broker(&dir);
     #[cfg(linux)]
     reader.configure_permission(&dir);
     Some(dir.join(&reader.exe))
@@ -233,7 +231,7 @@ fn is_windows_7() -> bool {
     false
 }
 
-fn execute(path: PathBuf, args: Vec<String>, _ui: bool) {
+fn execute(path: PathBuf, args: Vec<String>, _ui: bool, stdin_text: Option<String>) {
     println!("executing {}", path.display());
     // setup env
     let exe = std::env::current_exe().unwrap_or_default();
@@ -251,7 +249,12 @@ fn execute(path: PathBuf, args: Vec<String>, _ui: bool) {
     }
 
     cmd.env(APPNAME_RUNTIME_ENV_KEY, exe_name);
-    if use_null_stdio() {
+    if stdin_text.is_some() {
+        // A Remote link goes to the program on its standard input, so it is on no command line.
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+    } else if use_null_stdio() {
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -260,7 +263,13 @@ fn execute(path: PathBuf, args: Vec<String>, _ui: bool) {
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
     }
-    let _child = cmd.spawn();
+    let mut _child = cmd.spawn();
+    if let (Ok(child), Some(text)) = (_child.as_mut(), stdin_text) {
+        use std::io::Write;
+        if let Some(mut input) = child.stdin.take() {
+            let _ = writeln!(input, "{}", text);
+        }
+    }
 
     #[cfg(windows)]
     if _ui {
@@ -279,7 +288,7 @@ fn main() -> Result<(), String> {
     // Before anything else is loaded.
     #[cfg(windows)]
     pemma::harden_dll_search();
-    let mut args = Vec::new();
+    let mut args: Vec<String> = Vec::new();
     let mut i = 0;
     for arg in std::env::args() {
         if i > 0 {
@@ -319,6 +328,48 @@ fn main() -> Result<(), String> {
             std::process::exit(1);
         }
     }
+    // The staff viewer's link scheme: registered for the current user from here, by the file the
+    // staff member downloaded (it is the one that knows where it is). Nothing is unpacked.
+    #[cfg(windows)]
+    if matches!(args.first().map(String::as_str), Some("--register-viewer") | Some("--unregister-viewer")) {
+        if pemma_gate::install::running_as_system() {
+            pemma::out("Pemma Support: not for the SYSTEM account");
+            std::process::exit(5);
+        }
+        let result = if args[0] == "--register-viewer" {
+            pemma::register_viewer()
+        } else {
+            pemma::unregister_viewer()
+        };
+        return match result {
+            Ok(()) => {
+                pemma::out("Pemma Support: done");
+                Ok(())
+            }
+            Err(why) => {
+                pemma::out(&format!("Pemma Support: {}", why));
+                std::process::exit(1);
+            }
+        };
+    }
+    // The staff viewer opening a Remote link: never as SYSTEM or elevated. The link (it carries a
+    // key) is taken out of this process's command line, and goes to the program on its standard
+    // input, as `--view -`.
+    #[allow(unused_mut)]
+    let mut viewer_link: Option<String> = None;
+    #[cfg(windows)]
+    if pemma_gate::commands::is_viewer_launch(&args) {
+        if !pemma_gate::commands::viewer_may_run(
+            pemma_gate::install::running_as_system(),
+            pemma_gate::install::running_elevated(),
+        ) {
+            pemma::out("Pemma Support: the viewer does not run with administrator rights");
+            std::process::exit(5);
+        }
+        viewer_link = args.get(1).cloned();
+        pemma::scrub_command_line();
+        args = vec!["--view".to_owned(), "-".to_owned()];
+    }
     let mut ui = false;
     let reader = BinaryReader::new()?;
     #[cfg(windows)]
@@ -326,7 +377,7 @@ fn main() -> Result<(), String> {
         return privileged_run(reader, args);
     }
     if let Some(exe) = setup(reader, None, false, &args, &mut ui) {
-        execute(exe, args, ui);
+        execute(exe, args, ui, viewer_link);
     }
     Ok(())
 }
@@ -365,18 +416,12 @@ fn privileged_run(reader: BinaryReader, args: Vec<String>) -> Result<(), String>
         return Ok(());
     }
     // Run as LocalSystem (the service's own copy): the same program, from the protected folder.
-    execute(exe, args, false);
+    execute(exe, args, false, None);
     Ok(())
 }
 
 #[cfg(windows)]
 mod win {
-    use std::{fs, os::windows::process::CommandExt, path::Path, process::Command};
-
-    // Used for privacy mode(magnifier impl).
-    pub const RUNTIME_BROKER_EXE: &'static str = "C:\\Windows\\System32\\RuntimeBroker.exe";
-    pub const WIN_TOPMOST_INJECTED_PROCESS_EXE: &'static str = "RuntimeBroker_pemma.exe";
-
     #[allow(dead_code)]
     pub(super) fn schedule_verified_update_cleanup() -> std::io::Result<()> {
         use windows::{
@@ -403,26 +448,6 @@ mod win {
             )
         }
         .map_err(std::io::Error::other)
-    }
-
-    pub(super) fn copy_runtime_broker(dir: &Path) {
-        let src = RUNTIME_BROKER_EXE;
-        let tgt = WIN_TOPMOST_INJECTED_PROCESS_EXE;
-        let target_file = dir.join(tgt);
-        if target_file.exists() {
-            if let (Ok(src_file), Ok(tgt_file)) = (fs::read(src), fs::read(&target_file)) {
-                let src_md5 = format!("{:x}", md5::compute(&src_file));
-                let tgt_md5 = format!("{:x}", md5::compute(&tgt_file));
-                if src_md5 == tgt_md5 {
-                    return;
-                }
-            }
-        }
-        let _allow_err = Command::new(pemma_gate::install::system32("taskkill.exe"))
-            .args(&["/F", "/IM", "RuntimeBroker_pemma.exe"])
-            .creation_flags(winapi::um::winbase::CREATE_NO_WINDOW)
-            .output();
-        let _allow_err = std::fs::copy(src, &format!("{}\\{}", dir.to_string_lossy(), tgt));
     }
 }
 

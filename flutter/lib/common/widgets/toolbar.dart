@@ -1,3 +1,4 @@
+import 'package:flutter_hbb/pemma/pemma_logic.dart';
 import 'dart:async';
 import 'dart:convert';
 
@@ -464,8 +465,13 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
   }
 
   List<TTextMenu> v = [];
+  // Pemma Support: a viewer's Control menu is Transfer file, Terminal, Insert Ctrl + Alt + Del,
+  // Send clipboard keystrokes and Refresh. Nothing else: no elevation, OS password, camera,
+  // tunnelling, note, restart, lock, block input, switch sides, screenshot or recording.
+  final viewer = kPemmaViewerMode;
   // elevation
-  if (isDefaultConn &&
+  if (!viewer &&
+      isDefaultConn &&
       perms['keyboard'] != false &&
       ffi.elevationModel.showRequestMenu) {
     v.add(
@@ -476,7 +482,8 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
     );
   }
   // osPassword
-  if (isDefaultConn &&
+  if (!viewer &&
+      isDefaultConn &&
       perms['keyboard'] != false &&
       bind.mainGetBuildinOption(key: kOptionHideToolbarOsPassword) != 'Y') {
     v.add(
@@ -599,7 +606,8 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
           child: Text(translate('Transfer file')),
           onPressed: () => connectWithToken(isFileTransfer: true)),
     );
-    if (bind.mainGetBuildinOption(key: kOptionHideToolbarViewCamera) != 'Y' &&
+    if (!viewer &&
+        bind.mainGetBuildinOption(key: kOptionHideToolbarViewCamera) != 'Y' &&
         !isViewCameraMenuHidden()) {
       v.add(
         TTextMenu(
@@ -615,7 +623,8 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
             onPressed: () => connectWithToken(isTerminal: true)),
       );
     }
-    if (bind.mainGetBuildinOption(key: kOptionHideToolbarTcpTunneling) != 'Y' &&
+    if (!viewer &&
+        bind.mainGetBuildinOption(key: kOptionHideToolbarTcpTunneling) != 'Y' &&
         !isTcpTunnelingMenuHidden()) {
       v.add(
         TTextMenu(
@@ -625,7 +634,7 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
     }
   }
   // note
-  if (isDefaultConn && !bind.isDisableAccount()) {
+  if (!viewer && isDefaultConn && !bind.isDisableAccount()) {
     v.add(
       TTextMenu(
           child: Text(translate('Note')),
@@ -664,7 +673,8 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
     );
   }
   // restart
-  if (isDefaultConn &&
+  if (!viewer &&
+      isDefaultConn &&
       perms['restart'] != false &&
       (pi.platform == kPeerPlatformLinux ||
           pi.platform == kPeerPlatformWindows ||
@@ -678,7 +688,7 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
     );
   }
   // insertLock
-  if (isDefaultConn && !ffiModel.viewOnly && ffi.ffiModel.keyboard) {
+  if (!viewer && isDefaultConn && !ffiModel.viewOnly && ffi.ffiModel.keyboard) {
     v.add(
       TTextMenu(
           child: Text(translate('Insert Lock')),
@@ -687,7 +697,8 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
     );
   }
   // blockUserInput
-  if (isDefaultConn &&
+  if (!viewer &&
+      isDefaultConn &&
       ffi.ffiModel.keyboard &&
       ffi.ffiModel.permissions['block_input'] != false &&
       pi.platform == kPeerPlatformWindows) // privacy-mode != true ??
@@ -705,7 +716,8 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
         actionId: kShortcutActionToggleBlockInput));
   }
   // switchSides
-  if (isDefaultConn &&
+  if (!viewer &&
+      isDefaultConn &&
       isDesktop &&
       ffiModel.keyboard &&
       pi.platform != kPeerPlatformAndroid &&
@@ -753,7 +765,8 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
   // to-do:
   // 1. Web desktop
   // 2. Mobile, copy the image to the clipboard
-  if ((isDefaultConn || ffi.connType == ConnType.viewCamera) &&
+  if (!viewer &&
+      (isDefaultConn || ffi.connType == ConnType.viewCamera) &&
       isDesktop &&
       bind.mainGetBuildinOption(key: kOptionHideToolbarScreenshot) != 'Y') {
     final isScreenshotSupported = bind.sessionGetCommonSync(

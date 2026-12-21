@@ -57,4 +57,39 @@ void main() {
     expect(on(2000, 10), isFalse, reason: 'that screen is unplugged');
     expect(on(750, 0, const []), isFalse);
   });
+
+  test('the viewer window is titled with the salon PC\'s name, and says Pemma Support before it knows', () {
+    expect(pemmaViewerWindowTitle('Front desk PC'), 'Pemma Support \u2014 Front desk PC');
+    expect(pemmaViewerWindowTitle('  Front desk  '), 'Pemma Support \u2014 Front desk');
+    expect(pemmaViewerWindowTitle(''), 'Pemma Support');
+    expect(kPemmaViewerPlaceholderName.toLowerCase(), isNot(contains('rs_')));
+  });
+
+  test('only a Remote link is handled as one', () {
+    expect(isPemmaViewerLink('pemma-remote://view?v=1'), isTrue);
+    expect(isPemmaViewerLink('PEMMA-REMOTE://view?v=1'), isTrue);
+    expect(isPemmaViewerLink('rustdesk://connection/new/123'), isFalse);
+    expect(isPemmaViewerLink('https://pemma.com'), isFalse);
+    expect(isPemmaViewerLink(''), isFalse);
+    expect(isPemmaViewerLink(null), isFalse);
+  });
+
+  test('what the program answers to "open this link" is a session id or a sentence', () {
+    final ok = parsePemmaOpened('ok:rs_abc');
+    expect(ok.id, 'rs_abc');
+    expect(ok.error, '');
+    final refused = parsePemmaOpened('error:This Remote link is not valid. Start Remote in again from Pemma.');
+    expect(refused.id, '');
+    expect(refused.error, startsWith('This Remote link is not valid'));
+    // Nothing to open.
+    expect(parsePemmaOpened('error:').error, '');
+    expect(parsePemmaOpened('error:').id, '');
+    expect(parsePemmaOpened('what').error, isNotEmpty);
+  });
+
+  test('the viewer\'s words never name the old product', () {
+    for (final text in [kPemmaViewerOpening, kPemmaViewerClose, kPemmaViewerPlaceholderName]) {
+      expect(text.toLowerCase(), isNot(contains('rustdesk')));
+    }
+  });
 }

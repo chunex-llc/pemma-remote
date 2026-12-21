@@ -1,3 +1,4 @@
+import 'package:flutter_hbb/pemma/pemma_logic.dart';
 import 'dart:convert';
 import 'dart:async';
 
@@ -815,7 +816,7 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
         return const Offstage();
       }
     }));
-    if (!isWebDesktop) {
+    if (!isWebDesktop && !kPemmaViewerMode) {
       toolbarItems.add(_MobileActionMenu(ffi: widget.ffi));
     }
 
@@ -851,11 +852,15 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
             'Y') {
       toolbarItems.add(_KeyboardMenu(id: widget.id, ffi: widget.ffi));
     }
-    toolbarItems.add(_ChatMenu(id: widget.id, ffi: widget.ffi));
-    if (!isWeb) {
-      toolbarItems.add(_VoiceCallMenu(id: widget.id, ffi: widget.ffi));
+    // Pemma Support: a viewer has no chat, voice call or recording; what is left is view and
+    // control, clipboard, file transfer, terminal, disconnect and the display settings.
+    if (!kPemmaViewerMode) {
+      toolbarItems.add(_ChatMenu(id: widget.id, ffi: widget.ffi));
+      if (!isWeb) {
+        toolbarItems.add(_VoiceCallMenu(id: widget.id, ffi: widget.ffi));
+      }
+      if (!isWeb) toolbarItems.add(_RecordMenu());
     }
-    if (!isWeb) toolbarItems.add(_RecordMenu());
     toolbarItems.add(_CloseMenu(id: widget.id, ffi: widget.ffi));
     final toolbarBorderRadius = BorderRadius.all(Radius.circular(4.0));
     // innerAxis: how the toolbar icons themselves flow.

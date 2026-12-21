@@ -151,6 +151,20 @@ pub fn core_main() -> Option<CoreMainAction> {
     }
     hbb_common::init_log(false, &log_name);
 
+    // Pemma Support: the staff viewer (`--view <link>`) and its link scheme.
+    if crate::pemma::is_viewer_launch(&args) {
+        return core_main_viewer(&args);
+    }
+    if matches!(
+        args.first().map(String::as_str),
+        Some("--register-viewer") | Some("--unregister-viewer")
+    ) {
+        // Windows registers the link scheme from the single file, which knows where it is run
+        // from; macOS declares it in the bundle. Nothing here registers anything.
+        my_println!("Run the Pemma Support file you downloaded with this option to register the Remote link.");
+        return None;
+    }
+
     // linux uni (url) go here.
     #[cfg(all(target_os = "linux", feature = "flutter"))]
     if args.len() > 0 && args[0].starts_with(&crate::get_uri_prefix()) {
@@ -686,11 +700,43 @@ pub fn core_main() -> Option<CoreMainAction> {
             return None;
         }
     }
+    // Pemma Support: a `--` command that nothing above handled does not fall through to a window.
+    // Only the banner, About and the viewer go on to show one.
+    if let Some(first) = args.first() {
+        if first.starts_with("--") && !matches!(first.as_str(), "--cm" | "--about" | "--view") {
+            log::error!("Pemma Support: nothing handles the command {}", first);
+            return None;
+        }
+    }
     //_async_logger_holder.map(|x| x.flush());
     #[cfg(feature = "flutter")]
     return Some(CoreMainAction::StartUi(flutter_args));
     #[cfg(not(feature = "flutter"))]
     return Some(CoreMainAction::StartUi(args));
+}
+
+/// `--view <link>`: the staff viewer. Refused for a privileged process. The link (with the viewer's
+/// key) comes as the argument, or on standard input when the argument is `-`; it is kept in memory
+/// for the window to open, never logged and never written to disk, and the process's own copy of
+/// its command line is overwritten where the platform keeps one.
+fn core_main_viewer(args: &[String]) -> Option<CoreMainAction> {
+    if !crate::pemma_viewer::may_view() {
+        log::error!("Pemma Support: the viewer does not run with administrator rights");
+        my_println!("The Pemma Support viewer does not run with administrator rights.");
+        return None;
+    }
+    crate::pemma_viewer::enter_viewer_mode();
+    let from_argument = args.get(1).map_or(false, |a| a != "-");
+    if let Some(link) = crate::pemma_viewer::link_from_args(args) {
+        crate::pemma_viewer::set_pending_link(link);
+    }
+    if from_argument {
+        crate::pemma_viewer::scrub_command_line();
+    }
+    #[cfg(feature = "flutter")]
+    return Some(CoreMainAction::StartUi(Vec::new()));
+    #[cfg(not(feature = "flutter"))]
+    return Some(CoreMainAction::StartUi(args.to_vec()));
 }
 
 fn import_config(path: &str) {

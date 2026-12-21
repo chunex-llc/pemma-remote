@@ -436,6 +436,8 @@ pub enum Data {
     #[cfg(windows)]
     ControlledSessionCount(usize),
     CmErr(String),
+    /// The banner's heartbeat to the host (Pemma Support): sent every second while its window runs.
+    PemmaBeat,
     // CM-side file reading responses (Windows only)
     // These are sent from CM back to Connection when CM handles file reading
     /// Response to ReadFile: contains initial file list or error
@@ -1742,6 +1744,8 @@ pub struct ConnectionTmpl<T> {
 }
 
 pub type Connection = ConnectionTmpl<Conn>;
+/// The client end of an IPC connection (what `connect` returns).
+pub type ClientConnection = ConnectionTmpl<ConnClient>;
 
 impl<T> ConnectionTmpl<T>
 where

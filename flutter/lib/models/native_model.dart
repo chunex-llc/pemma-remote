@@ -161,15 +161,9 @@ class PlatformFFI {
       }
       _ffiBind = RustdeskImpl(dylib);
 
-      if (isLinux) {
-        if (isMain) {
-          // Start a dbus service for uri links, no need to await
-          _ffiBind.mainStartDbusServer();
-        }
-      } else if (isMacOS && isMain) {
-        // Start ipc service for uri links.
-        _ffiBind.mainStartIpcUrlServer();
-      }
+      // Pemma Support: no service for uri links (upstream starts a dbus service on Linux and an
+      // ipc service on macOS for them). A viewer's link reaches the app the operating system's way,
+      // and nothing else listens for one.
       _startListenEvent(_ffiBind); // global event
       try {
         if (isAndroid) {

@@ -5947,6 +5947,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "pemma-viewer"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "log",
+ "native-tls",
+ "tokio",
+ "tokio-tungstenite",
+]
+
+[[package]]
 name = "percent-encoding"
 version = "2.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7140,6 +7151,7 @@ dependencies = [
  "os-version",
  "parity-tokio-ipc",
  "pemma-gate",
+ "pemma-viewer",
  "percent-encoding",
  "piet",
  "piet-coregraphics",

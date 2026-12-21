@@ -181,10 +181,14 @@ The token is the whole authorisation: no ID, password, accept prompt on the PC, 
 or IP allow-list. The session has what RustDesk gives a fully authorised controller of an installed
 service: screen, keyboard and mouse (including the secure desktop and UAC prompts, as the installed
 service allows), clipboard, file transfer, terminal, and the controller's tools on a service (restart
-the PC, block local input, privacy mode, session recording).
+the PC, session recording).
 
-Off, and not switchable by the peer, by the host's options or by the connection window: port forwarding
-and tunnels, camera, remote printer, audio (the host's sound, and voice call), whiteboard ("show my
+Off, and not switchable by the peer, by the host's options or by the connection window: **privacy mode
+and block input** (the salon must always be able to see the banner and press Disconnect, and neither is
+part of what the tool is for: the host's permission table says no, a message asking for either is dropped
+(`remote_message_allowed`), the connection window cannot switch them on, the host does not advertise
+privacy mode so a viewer shows no control for it, and `privacy_mode::turn_on_privacy` and the broker's
+`start` refuse as the last door), port forwarding and tunnels, camera, remote printer, audio (the host's sound, and voice call), whiteboard ("show my
 cursor"). "Switch sides" (which would make this PC dial a peer-named address) is refused. There is no
 plugin framework in this build. A peer's avatar is shown only if it is an inline `data:image/` value; a
 URL is dropped, so the connection window never fetches one.
@@ -259,25 +263,42 @@ product name, `\\.\pipe\Pemma Support\query_cm`.
   last one ends. No setting hides it. What holds, per platform:
   - **Both.** The window's close and minimise are ignored. **Every second** a timer shows it again if it
     was hidden, restores it if it was minimised, puts it back at the top of the screen if it is no longer
-    mostly on any screen (dragged away, or a monitor unplugged), and asserts "always on top". **The host
-    ends the session when the banner goes away:** if the banner cannot be started, or its end of the
-    connection closes for any reason (the process was ended, crashed, or closed the connection cleanly),
-    the host sends itself a connection-manager error and closes the session (`CmErr` then `on_close`,
-    `src/server/connection.rs`). A clean close ends the session too: the read of the pipe fails with
-    "reset by the peer", which is an error.
-  - **Windows.** Two cases leave the session running with no banner: at the login screen (there is no
-    user desktop to show it on), and when the failure is that `explorer.exe` is not running. **Not
-    prevented:** a process running as the session user can move the banner to another virtual desktop (it
-    stays up and the host sees nothing wrong, but the person looking at the first desktop does not see
-    it), cover it with another always-on-top window for the part of a second between two ticks, or end it
-    (which ends the session).
-  - **macOS.** Since this slice the host ends the session when the banner goes away on macOS too (it did
-    not before: the error was sent on Windows only). The banner is a process with no Dock icon and no menu
-    bar (`NSApplication` activation policy "accessory"), and the menu items Quit, Hide and Hide Others
-    are removed from it, so ⌘Q and ⌘H do nothing (`flutter/macos/Runner/AppDelegate.swift`). Force Quit,
-    Activity Monitor or `kill` end the process, and so the session. **Not prevented:** moving the banner
-    to another Space. The exceptions above are Windows-only: macOS has no login-screen case and no
-    `explorer.exe`. None of this has been seen on a real Mac.
+    mostly on any screen (dragged away, or a monitor unplugged), and asserts "always on top".
+  - **The host ends the session when the banner goes away.** If the banner cannot be started, its end of
+    the connection closes for any reason (the process was ended or crashed, or closed it cleanly: the
+    read fails with "reset by the peer"), it stops answering, or it takes too long to start, the host
+    sends itself a connection-manager error and closes the session (`CmErr` then `on_close`,
+    `src/server/connection.rs`).
+  - **The banner has 5 seconds to start.** From the moment a session is authorised (at the login screen,
+    from the moment someone logs in) the host starts the banner and waits for it to connect; if it has not
+    within **5 seconds** the session ends. (Before this change it waited up to about 26 seconds, ten
+    start attempts a second apart and then twenty polls.) That includes starting the Flutter program, so
+    on a PC that is slow to start programs (an antivirus scanning the files for the first time) a session
+    can end for nothing; the number is Pemma's to change (`BANNER_START_SECS`).
+  - **The banner sends a heartbeat every second** while its window is running: the window tells its
+    process once a second that it is alive (`pemma_banner_beat`), and the process sends the host a beat
+    (`Data::PemmaBeat`) only while the window has done so within the last 3 seconds. If the host hears
+    nothing for **5 seconds** the session ends. A suspended banner process stops beating at once (all its
+    threads stop) and a hung window stops it within 3 seconds, so the session ends within about 5
+    seconds of a suspension and within about 8 of a hang.
+  - **A sign-out and sign-in during a session** (Windows, and macOS if the login window shows): when the
+    banner goes away and the PC is at the login screen, the host does not end the session; it waits for a
+    login, starts the banner again for that connection, and tells it who is connected. The 5-second start
+    deadline runs again from the login.
+  - **Where it still continues with no banner (Windows).** When the banner cannot start because
+    `explorer.exe` is not running (the host cannot find a desktop to put it on): the start attempt stops
+    at once, with that error, and the session continues. This is the one exception left. It is not a
+    case of a user hiding the banner: a PC with no `explorer.exe` has no desktop shell. (The login screen
+    is no longer an exception: see above.)
+  - **Windows.** **Not prevented:** a process running as the session user can move the banner to another
+    virtual desktop (it stays up and the host sees nothing wrong, but the person looking at the first
+    desktop does not see it), cover it with another always-on-top window for the part of a second between
+    two ticks, or end it (which ends the session).
+  - **macOS.** The banner is a process with no Dock icon and no menu bar (`NSApplication` activation
+    policy "accessory"), and the menu items Quit, Hide and Hide Others are removed from it, so ⌘Q and
+    ⌘H do nothing (`flutter/macos/Runner/AppDelegate.swift`). Force Quit, Activity Monitor or `kill` end
+    the process, and so the session. **Not prevented:** moving the banner to another Space. None of this
+    has been seen on a real Mac.
 - **About.** "Pemma Support remote screen", the version, "Based on RustDesk, Copyright © 2026 Purslane
   Tech Pte. Ltd. Licensed under the GNU Affero General Public License v3.0." (upstream's own copyright
   line), a link to the source (`https://github.com/chunex-llc/pemma-remote`) and to the licence text
@@ -320,12 +341,15 @@ release and checks a signature on each, so there are no loose DLLs or asset fold
     loads, the file and the unpacked program restrict where libraries are loaded from to the system
     folder and their own folder (`SetDllDirectory("")`, `SetDefaultDllDirectories`); what the loader
     brings in before that, from the file's own folder, is not covered by this.
-  - **The commands.** The single file acts on `--version`, `--install-service`, `--uninstall-service`
-    and the program's own `--tray`, `--about`, `--cm`, `--service`, `--server` and the helpers the host
-    starts. Anything else (`--install`, `--update`, `--elevate`, `--quick_support`, `--portable-service`,
-    `--connect`, ...) is refused, with exit code 1, before anything is unpacked, and again by the
-    program inside (`libs/pemma-gate/src/commands.rs`). A process running as SYSTEM never starts a
-    window.
+  - **The commands.** The single file acts on `--version`, `--install-service`, `--uninstall-service`,
+    `--register-viewer`, `--unregister-viewer`, `--view <link>` and the program's own `--tray`,
+    `--about`, `--cm`, `--service`, `--server` and the helpers the host starts. Anything else
+    (`--install`, `--update`, `--elevate`, `--quick_support`, `--portable-service`, `--connect`, ...) is
+    refused, with exit code 1, before anything is unpacked, and again by the program inside
+    (`libs/pemma-gate/src/commands.rs`). A `--` command that the program has no code for does nothing
+    and shows no window. A process running as SYSTEM never starts a window (the small window, About, the
+    tray icon, the banner and the viewer all count). `--view` is refused (exit 5) when the process is
+    SYSTEM or elevated.
 - **macOS (Apple silicon): `pemma-support-remote-macos-arm64.zip`**, the `Pemma Support.app` bundle
   (`ditto`, which keeps its links).
 
@@ -379,17 +403,142 @@ would elevate asks it first and is refused. What was removed or shut, and where:
   uninstalling, `elevate`).
 - **Upstream's installer, updater and tools** (`--install`, `--silent-install`, `--update`, `--uninstall`,
   `--install-idd`, `--install-remote-printer`, `--config`, `--option`, `--password`, `--assign`, ...) and
-  **viewer windows from a command line** (`--connect`, `--file-transfer`, `--terminal`, ..., and the
-  Flutter `multi_window` argument): refused by `commands.rs`, which both programs ask first.
+  **upstream's viewer windows from a command line** (`--connect`, `--file-transfer`, `--terminal`, ...):
+  refused by `commands.rs`, which both programs ask first. The Flutter `multi_window` argument, which is
+  how a window the viewer makes (the remote screen, file transfer, terminal) starts, is taken only by a
+  process that is a viewer (`pemma_viewer_mode`); in any other process it is ignored.
 
-**Privacy mode** (a controller's tool on a service) needs a copy of `RuntimeBroker.exe` named
-`RuntimeBroker_pemma.exe` next to the program. Upstream made that copy with a batch file run elevated,
-which this program does not do, and which its own check of the application name refused once the name had
-a space in it ("Pemma Support"), so the copy was never made. The copy is now made directly: by the
-privileged unpack (before the files are checked), and, if it is missing or differs, by the host, which
-runs as SYSTEM from the protected folder, with the system's own `taskkill` and `fs::copy`. The CI service
-run checks the copy is there. Privacy mode itself (the window broker and the injection) has not been run
-on a real PC.
+**Privacy mode** is off (see "What an admitted session can do"), so nothing copies a
+`RuntimeBroker_pemma.exe` any more: not the single file when it unpacks, and not the host. (Upstream's
+way of making that copy was an elevated batch file, which this program does not run, and its own check
+of the application name refused "Pemma Support" anyway.) `WindowInjection.dll` is still built and
+shipped; nothing loads it.
+
+## The viewer (what Pemma staff run)
+
+The same program, on the staff member's Windows PC or Mac, in a viewer mode. A staff member clicks
+"Remote in" in Pemma's admin site; their browser opens a link; the viewer opens a window onto the
+salon PC. They never see or type an ID, a password, an address or a token. The RustDesk client core
+is unchanged; what is Pemma's is the link, the transport, and what the window shows.
+
+### The link
+
+`pemma-remote://view?v=1&server=<host>&session=<sessionId>&key=<viewerKey>`, opened as
+`pemma-support-remote --view <link>` (the browser runs this through the registered scheme). Parsed
+strictly, in `libs/pemma-viewer/src/link.rs`:
+
+- the scheme is `pemma-remote` (any case), the "host" is `view` (one trailing slash is tolerated), the
+  query has exactly `v`, `server`, `session` and `key`, each once, no fragment, at most 512 characters.
+  `v` must be `1`; a link of another version says to update the program.
+- `server` must be exactly `remotesupport.pemma.com`, **or a host with at least one more label before
+  `pemma.ai` or `pemma.com`** (`a.pemma.com`, `x.y.pemma.ai`; labels of lowercase letters, digits and
+  hyphens), always `wss` on port 443. No port, IP address, trailing dot or user name is accepted. No
+  option, environment variable or file adds a host. A `pemma-dev-viewer` cargo feature (off in every
+  shipped build, and in CI's build of the three artifacts) lets the tests use `localhost[:port]` over
+  plain `ws`.
+- `session` is `rs_` and 1 to 64 of `A-Za-z0-9_-`; `key` is 43 characters of base64url that decode to
+  32 bytes (the last character carrying no stray bits).
+- A refused link says why in a sentence (not a Pemma Remote link; not valid, start Remote in again;
+  from a newer version; points somewhere other than Pemma). The sentences never contain the link.
+
+The key is never logged (the type has no `Display` and a silent `Debug`; a test captures every log line
+of a whole session and looks for it), never written to disk, and kept out of the process's command line:
+on Windows the single file takes the link from its own command line, overwrites that, and passes the
+link to the program it unpacks on **standard input** (`--view -`); the program overwrites its own copy
+too if it was given the link as an argument. On macOS the link arrives as an Apple event, not a command
+line. The viewer sets its log level so a `RUST_LOG` of `trace` cannot turn on the WebSocket library's
+request dump (which prints the key). The viewer holds the link in memory only; the window's code never
+sees the key (it asks the program to open "the link this process was started with" and gets a session
+id back). The session id is not secret and is the peer id the client core uses.
+
+**Registering the scheme.** `--register-viewer` (Windows, from the file the staff member downloaded)
+registers `pemma-remote` for the current user only, under `HKCU\Software\Classes\pemma-remote`, with
+the command `"<full path of this program>" --view "%1"`; `--unregister-viewer` removes it. It refuses
+when the program is somewhere another account could change it (its folder and the file must be owned,
+and writable, by only the current user, SYSTEM and Administrators): the browser would run whatever is
+there. The salon-side install never registers it and the small window never does. On macOS the bundle
+declares the scheme (`CFBundleURLTypes`, the one scheme `pemma-remote`); a link opens the app, which
+handles only links of that scheme. A `--view` is refused when the process is SYSTEM, elevated, or root.
+
+### The viewer's transport
+
+The viewer reaches the salon PC only through Pemma. The contract, which Pemma's server is built to:
+
+1. For each TCP connection the RustDesk client core wants to make to the remote side (the main
+   session, and the separate ones it opens for file transfer, a terminal window and a reconnect), the
+   viewer opens `wss://{server}/pipe/v1/remote/{session}/stream` with `Authorization: Bearer {key}` and
+   `Sec-WebSocket-Protocol: pemma-remote.v1`. The platform's TLS and certificate store check the
+   server (Windows SChannel, macOS Secure Transport); there is no way around a certificate that does not
+   check out, no extra root, and no proxy.
+2. After the `101`, **binary messages carry the byte stream in both directions**; message boundaries
+   mean nothing; a **text message is a protocol error** (the viewer closes with 1002).
+3. The viewer sends RustDesk's own protocol from its first byte. **Pemma's server sends the `PMT1` token
+   frame to the salon PC itself** (see "The token frame"), so the viewer never holds a token.
+4. Close codes (or the HTTP status of a refused upgrade) the viewer shows as plain sentences:
+   - `4401` (HTTP 401, 403): "This link is no longer valid. Start Remote in again from Pemma."
+   - `4404` (HTTP 404), and a normal close (1000, 1001): "The session has ended."
+   - `4409` (HTTP 409): "The salon PC is not connected."
+   - `4429` (HTTP 429): "Too many connections for this session."
+   - `1011`, any network error, any other code or HTTP status, a TLS failure: "Could not reach Pemma."
+   - a protocol error (a text message, a missing subprotocol, 1002 and the like): "Pemma sent something
+     this viewer does not understand. Start Remote in again from Pemma."
+
+**How it is wired** (`libs/pemma-viewer`, `src/pemma_viewer.rs`, one hook in `src/client.rs`): the
+client core's connect function, for a peer that is a session of this viewer, asks the viewer for a
+stream instead of dialling. The viewer opens the WebSocket first (so a refusal is the reason the core's
+connect fails), then makes a **loopback pair**: it binds `127.0.0.1` on an ephemeral port, connects to
+it from inside the process, accepts **only the connection whose source address is the socket it just
+opened** (any other connection that reaches the listener in that moment is dropped without a byte), and
+closes the listener. It lives for milliseconds; there is nothing for another program to find. One end
+goes to the client core, the other is pumped to and from the WebSocket. Each new core connection opens
+its own stream.
+
+**When a stream ends.** Closing the window ends every stream. A stream that ends for a reason that
+cannot be retried (4401, 4404, a normal close, a protocol error) ends the session at once, whichever
+stream it was, and no more are opened. The main stream ending for another reason (the salon PC not
+connected, network) leaves the core 3 seconds to reconnect on a fresh stream; if it has not, the
+window says why. The viewer itself never retries a stream.
+
+**No other network.** In viewer mode the program opens no connection, lookup or listener other than
+these streams (the host's rules apply: `NO_OUTSIDE_NETWORK`). The mode also removes the macOS listener
+for upstream's link handling (the ipc URL server) and the Linux dbus one. A runtime audit
+(`res/pemma/audit_viewer_network.sh`, run on a box) traces the viewer's `connect`, `bind` and `listen`
+system calls through a real session against a stub server and fails on any address other than the stub
+and the loopback pair.
+
+### What the staff member sees
+
+One window: the salon PC's screen in RustDesk's remote window, titled **"Pemma Support — <salon PC name
+as the host reports it>"** (the tab says the same name, never the session id), with a small toolbar for
+exactly: view and control (the keyboard menu), clipboard, **file transfer** and **terminal** (each in a
+window of its own, over its own stream), **Insert Ctrl + Alt + Del**, **Refresh**, **Disconnect**, and the
+display settings (scale, quality, monitor choice). No address book, ID field, password, settings beyond
+display, recording, chat, voice, camera, port forwarding, privacy mode, block input, switch sides,
+restart, lock, screenshot or elevation request. (The toolbar is RustDesk's, cut down:
+`flutter/lib/desktop/widgets/remote_toolbar.dart`, `common/widgets/toolbar.dart`.) When the session ends,
+a message over the window says why (the sentences above) with a Close button. The viewer's main window
+is hidden; the process ends when the last window it made closes.
+
+### Reading the contract
+
+Where the contract could be read two ways, this is the reading taken: "under `pemma.ai` or `pemma.com`" is
+a host with another label before the domain (the bare domains are not accepted); a trailing slash after
+`view` is tolerated and nothing else is; the host name is compared case-insensitively; an HTTP 401 or 403
+before the upgrade is the same as `4401` (and 404, 409, 429 likewise); a normal close from Pemma (1000,
+1001) is "The session has ended"; a key must be canonical base64url; the `Authorization` header and the
+subprotocol are sent on every stream, and a server that does not echo the subprotocol is a protocol error.
+
+### Testing it
+
+- `cargo test -p pemma-viewer --features dev`: the link (every refusal, the pin), the stream against a
+  stub WebSocket server (bytes both ways, headers, close codes and HTTP statuses to sentences, a second
+  connection opening a second stream, a text message, the loopback pair ignoring decoys, the key in no
+  log line). Without the feature: the build has no way to add a host.
+- `cargo test --lib` in the host: viewer mode and the sessions, the command list, the privileged-process
+  refusals.
+- On a box (`res/pemma/e2e_viewer.sh`): the dev-feature host service on Linux, a stub server that sends
+  `PMT1` and the token to `127.0.0.1:21118` and pipes, and a viewer session over a virtual display. See
+  the report of the slice for how far that got.
 
 ## No network
 

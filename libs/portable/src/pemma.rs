@@ -94,6 +94,107 @@ mod win {
         )
     }
 
+    /// Overwrites this process's own copy of its command line (the process environment block is
+    /// what task managers and WMI show), which carries a Remote link with the viewer's key.
+    pub fn scrub_command_line() {
+        extern "system" {
+            fn GetCommandLineW() -> *mut u16;
+        }
+        unsafe {
+            let line = GetCommandLineW();
+            if line.is_null() {
+                return;
+            }
+            let mut length = 0;
+            while *line.add(length) != 0 {
+                length += 1;
+            }
+            for i in 0..length {
+                *line.add(i) = b' ' as u16;
+            }
+        }
+    }
+
+    const SCHEME_KEY: &str = r"Software\Classes\pemma-remote";
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// Sets a string value (the key's default when `name` is empty) under HKCU.
+    fn set_value(key_path: &str, name: &str, value: &str) -> Result<(), String> {
+        use std::ptr::null_mut;
+        use winapi::um::winnt::{KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ};
+        use winapi::um::winreg::{RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY_CURRENT_USER};
+        let key = wide(key_path);
+        let name_wide = wide(name);
+        let data = wide(value);
+        unsafe {
+            let mut handle = null_mut();
+            let status = RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                0,
+                null_mut(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_WRITE,
+                null_mut(),
+                &mut handle,
+                null_mut(),
+            );
+            if status != 0 {
+                return Err(format!("cannot create HKCU\\{}: error {}", key_path, status));
+            }
+            let status = RegSetValueExW(
+                handle,
+                if name.is_empty() { null_mut() } else { name_wide.as_ptr() },
+                0,
+                REG_SZ,
+                data.as_ptr() as *const u8,
+                (data.len() * 2) as u32,
+            );
+            RegCloseKey(handle);
+            if status != 0 {
+                return Err(format!("cannot write HKCU\\{}: error {}", key_path, status));
+            }
+        }
+        Ok(())
+    }
+
+    /// Registers the `pemma-remote` link scheme for the current user only (HKCU), pointing at the
+    /// full path of this program with `--view "%1"`. Refuses if this program is somewhere another
+    /// account could change it: the browser would run whatever is there, as this user.
+    pub fn register_viewer() -> Result<(), String> {
+        let exe = std::env::current_exe().map_err(|e| format!("cannot tell where this program is: {}", e))?;
+        install::check_viewer_program(&exe)
+            .map_err(|why| format!("not registering the Remote link from here: {}", why))?;
+        let path = exe.to_string_lossy().into_owned();
+        if path.contains('"') {
+            return Err("the program's path has a quote in it".to_owned());
+        }
+        set_value(SCHEME_KEY, "", "URL:Pemma Remote")?;
+        set_value(SCHEME_KEY, "URL Protocol", "")?;
+        set_value(&format!("{}\\DefaultIcon", SCHEME_KEY), "", &format!("\"{}\",0", path))?;
+        set_value(
+            &format!("{}\\shell\\open\\command", SCHEME_KEY),
+            "",
+            &format!("\"{}\" --view \"%1\"", path),
+        )
+    }
+
+    /// Removes the registration.
+    pub fn unregister_viewer() -> Result<(), String> {
+        use winapi::um::winreg::{RegDeleteTreeW, HKEY_CURRENT_USER};
+        let key = wide(SCHEME_KEY);
+        let status = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, key.as_ptr()) };
+        // 2: it was not there.
+        if status == 0 || status == 2 {
+            Ok(())
+        } else {
+            Err(format!("cannot remove HKCU\\{}: error {}", SCHEME_KEY, status))
+        }
+    }
+
     /// Whether this run is privileged: the LocalSystem service, or an install command.
     pub fn is_privileged_run(args: &[String]) -> bool {
         install::running_as_system() || is_service_command(args)
@@ -127,9 +228,6 @@ mod win {
             file.write_to_file(&dir)?;
         }
         crate::write_meta(&dir, ts, &reader.package_paths);
-        // Privacy mode's helper: a copy of a system program, made here so it is in place before the
-        // files are checked (the host itself runs without any way to elevate).
-        crate::win::copy_runtime_broker(&dir);
         let mut files = Vec::new();
         walk_files(&dir, &mut files).map_err(|e| format!("cannot list {}: {}", dir.display(), e))?;
         for file in &files {

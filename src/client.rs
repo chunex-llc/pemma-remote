@@ -436,6 +436,15 @@ impl Client {
         if config::is_incoming_only() && !is_switch_sides_back(conn_type, &interface).await {
             bail!("Incoming only mode");
         }
+        // Pemma Support: a viewer's session. The core's connection to the remote side is one
+        // WebSocket to Pemma, carried over a loopback socket that only this process holds.
+        if crate::pemma_viewer::is_viewer_peer(peer) {
+            return Ok((
+                (crate::pemma_viewer::connect(peer).await?, true, None, None, "TCP"),
+                (0, "".to_owned()),
+                false,
+            ));
+        }
         // to-do: remember the port for each peer, so that we can retry easier
         if hbb_common::is_ip_str(peer) {
             return Ok((

@@ -4,6 +4,12 @@
 import 'dart:math' show Rectangle;
 
 const String kPemmaProductName = 'Pemma Support';
+
+/// Whether this process is the staff viewer (a `--view` start, or a window it made). The viewer
+/// window's title and tab labels use [kPemmaViewerTitle], which says the salon PC's name once the
+/// host has reported it.
+bool kPemmaViewerMode = false;
+String kPemmaViewerTitle = kPemmaProductName;
 const String kPemmaHomeSentence =
     'Pemma staff can connect to this PC to help when the salon asks. '
     'There is nothing to set up or do here.';
@@ -64,3 +70,33 @@ bool bannerIsOnScreen(Rectangle<double> banner, List<Rectangle<double>> screens)
   }
   return false;
 }
+
+/// The title of the viewer's window: "Pemma Support — <salon PC name as the host reports it>".
+String pemmaViewerWindowTitle(String hostName) {
+  final name = hostName.trim();
+  return name.isEmpty ? kPemmaProductName : '$kPemmaProductName \u2014 $name';
+}
+
+/// What the viewer's window and tabs call the remote PC before it has said its name.
+const String kPemmaViewerPlaceholderName = 'Salon PC';
+
+/// Whether a link that reached the program (macOS opens the app for a link) is one for the viewer.
+/// Only these are handled; anything else is ignored.
+bool isPemmaViewerLink(String? link) {
+  if (link == null) return false;
+  final head = 'pemma-remote://';
+  return link.length >= head.length &&
+      link.substring(0, head.length).toLowerCase() == head;
+}
+
+/// Splits what the program answers to "open this link" (`ok:<session id>`, `error:<sentence>`).
+/// Returns (session id, sentence); one of them is empty.
+({String id, String error}) parsePemmaOpened(String answer) {
+  if (answer.startsWith('ok:')) return (id: answer.substring(3), error: '');
+  if (answer.startsWith('error:')) return (id: '', error: answer.substring(6));
+  return (id: '', error: 'Could not open this link.');
+}
+
+/// The words of the viewer's small windows.
+const String kPemmaViewerOpening = 'Opening the remote screen\u2026';
+const String kPemmaViewerClose = 'Close';

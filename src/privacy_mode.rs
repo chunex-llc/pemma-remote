@@ -260,6 +260,14 @@ pub async fn turn_on_privacy(
     conn_id: i32,
     #[cfg(windows)] prepared_display: Option<u32>,
 ) -> Option<ResultType<bool>> {
+    // Pemma Support: privacy mode is off (the salon must always see the banner and reach
+    // Disconnect); the permission table and the message filter refuse it first, this is the last
+    // door.
+    if !crate::pemma::PRIVACY_MODE_AVAILABLE {
+        return Some(Err(hbb_common::anyhow::anyhow!(
+            "Pemma Support has no privacy mode"
+        )));
+    }
     #[cfg(windows)]
     if get_supported_impl(impl_key) == PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY
         && crate::virtual_display_manager::is_amyuni_idd()
