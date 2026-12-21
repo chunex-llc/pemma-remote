@@ -482,7 +482,7 @@ jobs:
             $out = Join-Path $env:RUNNER_TEMP "noelev-$($cmd.TrimStart('-')).txt"
             $bat = Join-Path $env:RUNNER_TEMP "noelev-$($cmd.TrimStart('-')).cmd"
             Remove-Item $out -ErrorAction SilentlyContinue
-            Set-Content -Path $bat -Encoding ASCII -Value "@echo off`r`n`"$exe`" $cmd > `"$out`" 2>&1`r`necho exit=%errorlevel% >> `"$out`""
+            Set-Content -Path $bat -Encoding ASCII -Value "@echo off`r`nstart `"`" /wait `"$exe`" $cmd > `"$out`" 2>&1`r`necho exit=%errorlevel% >> `"$out`""
             & runas.exe /trustlevel:0x20000 "cmd.exe /c $bat" 2>&1 | Out-String | Write-Host
             $deadline = (Get-Date).AddSeconds(40)
             while ((Get-Date) -lt $deadline -and -not ((Test-Path $out) -and (Select-String -Path $out -Pattern '^exit=' -Quiet))) { Start-Sleep -Seconds 2 }
