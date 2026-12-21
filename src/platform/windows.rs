@@ -75,7 +75,7 @@ use windows::Win32::{
         CloseHandle as WinCloseHandle, ERROR_SERVICE_DOES_NOT_EXIST, HANDLE as WinHANDLE,
     },
     Security::{
-        EqualSid, GetTokenInformation as WinGetTokenInformation, IsWellKnownSid, TokenUser,
+        GetTokenInformation as WinGetTokenInformation, IsWellKnownSid, TokenUser,
         WinLocalSystemSid, TOKEN_QUERY as WIN_TOKEN_QUERY, TOKEN_USER,
     },
     System::Diagnostics::ToolHelp::{
@@ -829,7 +829,7 @@ async fn launch_server(session_id: DWORD, close_first: bool) -> ResultType<HANDL
     );
     let host = launch_privileged_process(session_id, &cmd)?;
     // Pemma Support: this is the host that admitted remote-screen connections are handed to.
-    crate::pemma::host_launched(host);
+    crate::pemma::host_launched(host as usize);
     Ok(host)
 }
 
@@ -2749,7 +2749,7 @@ pub fn is_process_system_or_console_user(process_id: DWORD) -> ResultType<bool> 
                 std::ptr::read_unaligned(console_buffer.as_ptr() as *const TOKEN_USER);
             let process_user: TOKEN_USER =
                 std::ptr::read_unaligned(process_buffer.as_ptr() as *const TOKEN_USER);
-            Ok(EqualSid(console_user.User.Sid, process_user.User.Sid).is_ok())
+            Ok(EqualSid(console_user.User.Sid.0 as _, process_user.User.Sid.0 as _) != 0)
         })();
         if !process_token.is_invalid() {
             let _ = WinCloseHandle(process_token);

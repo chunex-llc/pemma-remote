@@ -62,7 +62,7 @@ pub fn start_service() {
 /// The service launched `process` as the host for the current session. The registry keeps its own
 /// duplicate of the handle, which holds the process id for as long as that host is the current one.
 #[cfg(windows)]
-pub fn host_launched(process: *mut std::ffi::c_void) {
+pub fn host_launched(process: usize) {
     use windows::Win32::Foundation::{
         CloseHandle, DuplicateHandle, DUPLICATE_SAME_ACCESS, HANDLE as WinHANDLE,
     };
