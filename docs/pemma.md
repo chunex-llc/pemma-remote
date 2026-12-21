@@ -341,6 +341,10 @@ service role is wired in at `run_service` and `launch_server` in `src/platform/w
 
 ## Build and CI
 
-`.github/workflows/pemma.yml` runs the Rust tests on Linux and builds the host for Windows x64,
-Windows ARM64 and macOS (Apple silicon), unsigned, uploading the build as workflow artifacts. It signs
-and publishes nothing. Linux, Android, iOS and web are not built.
+`.github/workflows/pemma.yml` runs the Rust tests on Linux and builds, unsigned, one file per platform
+as workflow artifacts: `pemma-support-remote-windows-x64` and `pemma-support-remote-windows-arm64`
+(each holds `pemma-support-remote.exe`) and `pemma-support-remote-macos-arm64`
+(`pemma-support-remote-macos-arm64.zip`). On each Windows runner it also checks the file (`--version`,
+file properties, nothing unpacked), then installs it as the LocalSystem service, checks the service
+listens on `127.0.0.1:21118` from the protected folder, and removes it. It signs and publishes nothing.
+Linux, Android, iOS and web are not built.
