@@ -68,6 +68,119 @@ pub fn banner_ui_alive() -> bool {
     now.saturating_sub(BANNER_UI_BEAT.load(std::sync::atomic::Ordering::Relaxed)) <= BANNER_UI_STALE_SECS
 }
 
+/// Whether the banner is where the person at the PC is looking, which is what it has to be for the
+/// banner to say it is alive (Windows). It is not if the input desktop is not the one this window is
+/// on (someone made and switched to another desktop), or if no visible window of this process is on
+/// the current virtual desktop (someone moved it, or switched to another one). The desktop that
+/// holds a UAC prompt, the lock screen or Ctrl+Alt+Del cannot be opened by a user's process; the
+/// banner cannot be shown there and is not asked to be, so that does not count against it.
+#[cfg(windows)]
+pub fn banner_is_in_view() -> bool {
+    use winapi::um::processthreadsapi::{GetCurrentProcessId, GetCurrentThreadId};
+    use winapi::um::winuser::{
+        CloseDesktop, EnumWindows, GetThreadDesktop, GetUserObjectInformationW, GetWindowThreadProcessId,
+        IsWindowVisible, OpenInputDesktop, UOI_NAME,
+    };
+    unsafe fn desktop_name(desktop: winapi::shared::minwindef::LPVOID) -> Option<String> {
+        let mut buffer = [0u16; 256];
+        let mut needed = 0u32;
+        if GetUserObjectInformationW(desktop, UOI_NAME as i32, buffer.as_mut_ptr() as _, (buffer.len() * 2) as u32, &mut needed) == 0 {
+            return None;
+        }
+        Some(String::from_utf16_lossy(&buffer[..(needed as usize / 2).saturating_sub(1)]))
+    }
+    unsafe extern "system" fn collect(
+        window: winapi::shared::windef::HWND,
+        found: winapi::shared::minwindef::LPARAM,
+    ) -> winapi::shared::minwindef::BOOL {
+        let found = &mut *(found as *mut Vec<usize>);
+        let mut process = 0u32;
+        GetWindowThreadProcessId(window, &mut process);
+        if process == GetCurrentProcessId() && IsWindowVisible(window) != 0 {
+            found.push(window as usize);
+        }
+        1
+    }
+    unsafe {
+        // DESKTOP_READOBJECTS
+        let input = OpenInputDesktop(0, 0, 0x0001);
+        if !input.is_null() {
+            let mine = desktop_name(GetThreadDesktop(GetCurrentThreadId()) as _);
+            let theirs = desktop_name(input as _);
+            CloseDesktop(input);
+            if mine.is_none() || mine != theirs {
+                return false;
+            }
+        }
+        let mut windows: Vec<usize> = Vec::new();
+        EnumWindows(Some(collect), &mut windows as *mut Vec<usize> as _);
+        if windows.is_empty() {
+            return false;
+        }
+        use windows::Win32::{
+            Foundation::HWND,
+            System::Com::{CoCreateInstance, CLSCTX_ALL},
+            UI::Shell::{IVirtualDesktopManager, VirtualDesktopManager},
+        };
+        let manager: Result<IVirtualDesktopManager, _> = CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_ALL);
+        match manager {
+            // Without the service (an older Windows) there is nothing to ask: the desktop test above
+            // is all there is.
+            Err(_) => true,
+            Ok(manager) => windows.iter().any(|w| {
+                manager
+                    .IsWindowOnCurrentVirtualDesktop(HWND(*w as *mut _))
+                    .map(|on| on.as_bool())
+                    .unwrap_or(true)
+            }),
+        }
+    }
+}
+
+/// The banner this host started for this session: its process id, and the handle that keeps the id
+/// from being reused (Windows). The host accepts a banner only from this process.
+#[cfg(windows)]
+static BANNER_PROCESS: std::sync::Mutex<Option<(u32, isize)>> = std::sync::Mutex::new(None);
+
+/// Called with the process handle `LaunchProcessWin` returned for the banner the host just started.
+#[cfg(windows)]
+pub fn banner_started(handle: *mut std::ffi::c_void) {
+    use winapi::um::{handleapi::CloseHandle, processthreadsapi::GetProcessId};
+    if handle.is_null() {
+        return;
+    }
+    let pid = unsafe { GetProcessId(handle as _) };
+    if let Ok(mut slot) = BANNER_PROCESS.lock() {
+        if let Some((_, old)) = slot.replace((pid, handle as isize)) {
+            unsafe { CloseHandle(old as _) };
+        }
+    }
+}
+
+/// The process id of the banner this host started, if it did.
+#[cfg(windows)]
+pub fn banner_pid() -> Option<u32> {
+    BANNER_PROCESS.lock().ok().and_then(|slot| slot.map(|(pid, _)| pid))
+}
+
+/// What the host's error says when the process serving the banner's pipe is one it did not start.
+pub const STRAY_BANNER: &str = "stray banner: ";
+
+/// Ends a banner process the host did not start (one left from before the host was restarted, or
+/// one somebody else made), so the host can start its own.
+#[cfg(windows)]
+pub fn end_stray_banner(pid: u32) {
+    use winapi::um::{handleapi::CloseHandle, processthreadsapi::{OpenProcess, TerminateProcess}};
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    unsafe {
+        let process = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        if !process.is_null() {
+            TerminateProcess(process, 1);
+            CloseHandle(process);
+        }
+    }
+}
+
 /// The commands this build acts on: the common list, plus the development service of a test build
 /// on Unix (which no shipped build has).
 pub fn arguments_allowed(args: &[String]) -> bool {

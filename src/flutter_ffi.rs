@@ -1152,6 +1152,11 @@ pub fn main_get_app_name() -> String {
 /// Pemma Support: the banner's window calls this every second; the banner process vouches for its
 /// window to the host only while it does.
 pub fn pemma_banner_beat() -> SyncReturn<bool> {
+    // The banner vouches for itself only while it is where the person at the PC is looking.
+    #[cfg(windows)]
+    if !crate::pemma::banner_is_in_view() {
+        return SyncReturn(false);
+    }
     crate::pemma::banner_ui_beat();
     SyncReturn(true)
 }
@@ -1180,6 +1185,20 @@ pub fn pemma_viewer_open_link(link: String) -> SyncReturn<String> {
 /// What the window says when the session is over; empty while it is not.
 pub fn pemma_viewer_end_reason(id: String) -> SyncReturn<String> {
     SyncReturn(crate::pemma_viewer::end_reason(&id))
+}
+
+/// Turns the text clipboard on or off, both ways, for one session. It starts every session off.
+pub fn pemma_viewer_set_clipboard(id: String, on: bool) -> SyncReturn<bool> {
+    crate::pemma_viewer::set_clipboard_shared(&id, on);
+    // The monitor reads and sends the clipboard only while some session requires it.
+    #[cfg(not(target_os = "ios"))]
+    crate::flutter::update_text_clipboard_required();
+    SyncReturn(crate::pemma_viewer::clipboard_shared(&id))
+}
+
+/// Whether the clipboard is shared for this session.
+pub fn pemma_viewer_clipboard(id: String) -> SyncReturn<bool> {
+    SyncReturn(crate::pemma_viewer::clipboard_shared(&id))
 }
 
 /// The window closed.

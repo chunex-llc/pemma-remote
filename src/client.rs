@@ -436,6 +436,11 @@ impl Client {
         if config::is_incoming_only() && !is_switch_sides_back(conn_type, &interface).await {
             bail!("Incoming only mode");
         }
+        // Pemma Support: a viewer connects to its own sessions and to nothing else: no address, no
+        // domain, no ID, before anything can dial.
+        if crate::pemma_viewer::is_viewer_mode() && !crate::pemma_viewer::is_viewer_peer(peer) {
+            bail!("The viewer only connects to its own sessions.");
+        }
         // Pemma Support: a viewer's session. The core's connection to the remote side is one
         // WebSocket to Pemma, carried over a loopback socket that only this process holds.
         if crate::pemma_viewer::is_viewer_peer(peer) {
@@ -3076,7 +3081,10 @@ impl LoginConfigHandler {
     ///
     /// * `config` - [`PeerConfig`] to save.
     pub fn save_config(&mut self, config: PeerConfig) {
-        config.store(&self.id);
+        // Pemma Support: a viewer writes no record of a session.
+        if crate::pemma_viewer::writes_records() {
+            config.store(&self.id);
+        }
         self.config = config;
     }
 
@@ -3347,7 +3355,9 @@ impl LoginConfigHandler {
             } else {
                 self.config.options.insert(name, "Y".to_owned());
             }
-            self.config.store(&self.id);
+            if crate::pemma_viewer::writes_records() {
+                self.config.store(&self.id);
+            }
             return None;
         }
 
@@ -3871,6 +3881,13 @@ impl LoginConfigHandler {
             .into()
         } else {
             Default::default()
+        };
+        // Pemma Support: a viewer says nothing about the staff member: not their OS user name, not a
+        // RustDesk ID, not an avatar or a device id.
+        let (my_id, display_name, avatar, hwid) = if crate::pemma_viewer::is_viewer_mode() {
+            (String::new(), "Pemma Support".to_owned(), String::new(), Bytes::new())
+        } else {
+            (my_id, display_name, avatar, hwid)
         };
         let mut lr = LoginRequest {
             username: pure_id,

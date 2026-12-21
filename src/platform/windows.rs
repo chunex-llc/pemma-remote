@@ -930,6 +930,10 @@ pub fn run_exe_in_session(
             io::Error::last_os_error()
         );
     }
+    // Pemma Support: the host holds the banner it starts, by the process it made.
+    if arg.first() == Some(&"--cm") {
+        crate::pemma::banner_started(h as *mut std::ffi::c_void);
+    }
     Ok(None)
 }
 

@@ -818,6 +818,14 @@ impl<T: InvokeUiSession> Remote<T> {
                 }
             }
             Data::Message(msg) => {
+                // Pemma Support: in a viewer, clipboard data leaves only for a session that has it
+                // shared, and files never leave through the clipboard.
+                if crate::pemma_viewer::is_viewer_mode() {
+                    let id = self.handler.lc.read().unwrap().id.clone();
+                    if !crate::pemma_viewer::outgoing_allowed(&id, &msg) {
+                        return true;
+                    }
+                }
                 let msg = self.trusted_device.outgoing(msg);
                 // The Flutter clipboard broadcast is process-wide, so a clipboard can reach this
                 // round's queue before the round has logged in; it is dropped here, on the round
@@ -1715,6 +1723,14 @@ impl<T: InvokeUiSession> Remote<T> {
 
     async fn handle_msg_from_peer(&mut self, data: &[u8], peer: &mut Stream) -> bool {
         if let Ok(msg_in) = Message::parse_from_bytes(&data) {
+            // Pemma Support: in a viewer, what the host sends that is not the viewer's to take (the
+            // clipboard unless shared, files through the clipboard, chat) is dropped here.
+            if crate::pemma_viewer::is_viewer_mode() {
+                let id = self.handler.lc.read().unwrap().id.clone();
+                if !crate::pemma_viewer::incoming_allowed(&id, &msg_in) {
+                    return true;
+                }
+            }
             match msg_in.union {
                 Some(message::Union::VideoFrame(vf)) => {
                     if !self.first_frame {

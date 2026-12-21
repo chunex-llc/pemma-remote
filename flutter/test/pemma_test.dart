@@ -65,6 +65,15 @@ void main() {
     expect(kPemmaViewerPlaceholderName.toLowerCase(), isNot(contains('rs_')));
   });
 
+  test('a name the host reports is made safe before it is shown', () {
+    expect(pemmaSafeName('Front\ndesk\tPC'), 'Front desk PC');
+    expect(pemmaSafeName('A\u202eB\u0000C\u2028D'), 'A B C D');
+    expect(pemmaSafeName('  \u200b  '), '');
+    expect(pemmaSafeName('x' * 200).length, kPemmaViewerNameMax);
+    expect(pemmaViewerWindowTitle('Front\ndesk'), 'Pemma Support \u2014 Front desk');
+    expect(pemmaViewerWindowTitle('\u202e\u0007'), 'Pemma Support');
+  });
+
   test('only a Remote link is handled as one', () {
     expect(isPemmaViewerLink('pemma-remote://view?v=1'), isTrue);
     expect(isPemmaViewerLink('PEMMA-REMOTE://view?v=1'), isTrue);

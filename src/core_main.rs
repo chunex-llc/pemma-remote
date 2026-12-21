@@ -43,6 +43,13 @@ fn finish_macos_update(result: hbb_common::ResultType<()>) -> Option<CoreMainAct
 /// If it returns [`Some`], the action determines whether to start the UI or report failure.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn core_main() -> Option<CoreMainAction> {
+    // Pemma Support: a viewer's logger must never be asked for more than `debug` (the WebSocket
+    // library prints its whole request, key included, at `trace`). `RUST_LOG` goes before the
+    // logger could read it, and the level is capped now and again once the logger has started.
+    if std::env::args().nth(1).as_deref() == Some("--view") {
+        std::env::remove_var("RUST_LOG");
+        pemma_viewer::clamp_log_level();
+    }
     // Before global_init: with drm its is_x11() can read Config (allow-drm-capture), and Config
     // loads from a path named after the custom client's app name. global_init's first two steps
     // run first, for the custom client: its signature check uses libsodium, and the probe child
@@ -153,7 +160,7 @@ pub fn core_main() -> Option<CoreMainAction> {
 
     // Pemma Support: the staff viewer (`--view <link>`) and its link scheme.
     if crate::pemma::is_viewer_launch(&args) {
-        return core_main_viewer(&args);
+        return core_main_viewer(&mut args);
     }
     if matches!(
         args.first().map(String::as_str),
@@ -719,10 +726,10 @@ pub fn core_main() -> Option<CoreMainAction> {
 /// key) comes as the argument, or on standard input when the argument is `-`; it is kept in memory
 /// for the window to open, never logged and never written to disk, and the process's own copy of
 /// its command line is overwritten where the platform keeps one.
-fn core_main_viewer(args: &[String]) -> Option<CoreMainAction> {
-    if !crate::pemma_viewer::may_view() {
-        log::error!("Pemma Support: the viewer does not run with administrator rights");
-        my_println!("The Pemma Support viewer does not run with administrator rights.");
+fn core_main_viewer(args: &mut Vec<String>) -> Option<CoreMainAction> {
+    if let Some(why) = crate::pemma_viewer::refusal() {
+        log::error!("Pemma Support: the viewer is refused here");
+        my_println!("{}", why);
         return None;
     }
     crate::pemma_viewer::enter_viewer_mode();
@@ -732,6 +739,10 @@ fn core_main_viewer(args: &[String]) -> Option<CoreMainAction> {
     }
     if from_argument {
         crate::pemma_viewer::scrub_command_line();
+        // This process's own copies of the link are overwritten too.
+        for arg in args.iter_mut().skip(1) {
+            crate::pemma_viewer::zero(arg);
+        }
     }
     #[cfg(feature = "flutter")]
     return Some(CoreMainAction::StartUi(Vec::new()));

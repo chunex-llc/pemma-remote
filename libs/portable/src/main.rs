@@ -264,11 +264,12 @@ fn execute(path: PathBuf, args: Vec<String>, _ui: bool, stdin_text: Option<Strin
             .stderr(Stdio::inherit());
     }
     let mut _child = cmd.spawn();
-    if let (Ok(child), Some(text)) = (_child.as_mut(), stdin_text) {
+    if let (Ok(child), Some(mut text)) = (_child.as_mut(), stdin_text) {
         use std::io::Write;
         if let Some(mut input) = child.stdin.take() {
             let _ = writeln!(input, "{}", text);
         }
+        pemma::zero_string(&mut text);
     }
 
     #[cfg(windows)]
@@ -368,6 +369,10 @@ fn main() -> Result<(), String> {
         }
         viewer_link = args.get(1).cloned();
         pemma::scrub_command_line();
+        // This process's own copies of the link are overwritten too.
+        for arg in args.iter_mut() {
+            pemma::zero_string(arg);
+        }
         args = vec!["--view".to_owned(), "-".to_owned()];
     }
     let mut ui = false;

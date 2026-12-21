@@ -104,7 +104,27 @@ pub const ASIDE_MARK: &str = ".refused-";
 /// let that account be run as the staff member.
 #[cfg(windows)]
 pub fn check_viewer_program(path: &Path) -> Result<(), String> {
+    // Not a network path, and not a drive that can be taken away or is someone else's.
+    let text = path.to_string_lossy();
+    if text.starts_with(r"\\") {
+        return Err(format!("{}: a network path", path.display()));
+    }
+    {
+        use winapi::um::fileapi::GetDriveTypeW;
+        let root: Vec<u16> = text.chars().take(3).collect::<String>().encode_utf16().chain(std::iter::once(0)).collect();
+        // DRIVE_FIXED
+        if unsafe { GetDriveTypeW(root.as_ptr()) } != 3 {
+            return Err(format!("{}: not on a fixed drive", path.display()));
+        }
+    }
     let dir = path.parent().ok_or_else(|| "the program has no folder".to_owned())?;
+    // The folders above it too: whoever can rename one of them can swap the program.
+    for above in dir.ancestors().skip(1) {
+        if above.as_os_str().is_empty() {
+            continue;
+        }
+        owner::check_ancestor_for_user(above).map_err(|why| format!("{}: {}", above.display(), why))?;
+    }
     owner::check_folder_for_user(dir).map_err(|why| format!("{}: {}", dir.display(), why))?;
     let file = open_for_check(path).map_err(|e| format!("{}: cannot open: {}", path.display(), e))?;
     owner::check_file_for_user(&file).map_err(|why| format!("{}: {}", path.display(), why))
@@ -191,6 +211,15 @@ mod tests {
         let refused = check_viewer_program(&program);
         std::fs::remove_dir_all(&shared).ok();
         assert!(refused.is_err(), "a folder every user can write was accepted");
+    }
+
+    #[test]
+    fn a_network_path_or_a_removable_drive_is_not_a_place_to_register_the_viewer_from() {
+        let unc = std::path::Path::new(r"\\server\share\pemma-support-remote.exe");
+        let refused = check_viewer_program(unc);
+        assert!(refused.unwrap_err().contains("network"), "a network path was not refused as one");
+        let verbatim = std::path::Path::new(r"\\?\UNC\server\share\pemma-support-remote.exe");
+        assert!(check_viewer_program(verbatim).is_err());
     }
 
     #[test]

@@ -1124,7 +1124,10 @@ Future<List<TToggleMenu>> toolbarDisplayToggle(
   final isSupportIfPeer_1_2_4 = versionCmp(pi.version, '1.2.4') >= 0 &&
       bind.mainHasFileClipboard() &&
       pi.platformAdditions.containsKey(kPlatformAdditionsHasFileClipboard);
-  if (isDefaultConn &&
+  // Pemma Support: not in a viewer; files go through the file transfer window, and nothing turns
+  // the clipboard on but the one "Share clipboard" button (the program enforces both).
+  if (!kPemmaViewerMode &&
+      isDefaultConn &&
       ffiModel.keyboard &&
       perms['file'] != false &&
       (isSupportIfPeer_1_2_3 || isSupportIfPeer_1_2_4)) {
@@ -1144,7 +1147,10 @@ Future<List<TToggleMenu>> toolbarDisplayToggle(
         child: Text(translate('Enable file copy and paste'))));
   }
   // disable clipboard
-  if (isDefaultConn && ffiModel.keyboard && perms['clipboard'] != false) {
+  if (!kPemmaViewerMode &&
+      isDefaultConn &&
+      ffiModel.keyboard &&
+      perms['clipboard'] != false) {
     final enabled = !ffiModel.viewOnly;
     final option = 'disable-clipboard';
     var value =
@@ -1162,7 +1168,10 @@ Future<List<TToggleMenu>> toolbarDisplayToggle(
         child: Text(translate('Disable clipboard'))));
   }
   // lock after session end
-  if (isDefaultConn && ffiModel.keyboard && !ffiModel.isPeerAndroid) {
+  if (!kPemmaViewerMode &&
+      isDefaultConn &&
+      ffiModel.keyboard &&
+      !ffiModel.isPeerAndroid) {
     final enabled = !ffiModel.viewOnly;
     final option = 'lock-after-session-end';
     final value =

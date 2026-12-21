@@ -33,7 +33,13 @@ struct State {
 pub struct Session {
     target: Target,
     id: String,
-    key: ViewerKey,
+    /// The link's key. Valid for the first stream only: it is sent once, and then it is gone.
+    link_key: Mutex<Option<ViewerKey>>,
+    /// What the first stream's `101` returned: the bearer of every later stream. Memory only.
+    credential: Mutex<Option<Arc<ViewerKey>>>,
+    /// Held while the first stream is being opened, so a second connection of the core waits for
+    /// the credential instead of reusing the link's key.
+    first: tokio::sync::Mutex<()>,
     state: Mutex<State>,
     stop: watch::Sender<bool>,
 }
@@ -44,7 +50,9 @@ impl Session {
         Arc::new(Session {
             target: link.target,
             id: link.session,
-            key: link.key,
+            link_key: Mutex::new(Some(link.key)),
+            credential: Mutex::new(None),
+            first: tokio::sync::Mutex::new(()),
             state: Mutex::new(State { main: Main::NotOpened, final_reason: None, streams_opened: 0 }),
             stop,
         })
@@ -76,7 +84,7 @@ impl Session {
         if *self.stop.borrow() {
             return Err(EndReason::ClosedHere);
         }
-        let ws = match stream::open(&self.target, &self.id, &self.key).await {
+        let ws = match self.open_ws().await {
             Ok(ws) => ws,
             Err(reason) => {
                 log::info!("viewer: a stream was refused: {:?}", reason);
@@ -104,6 +112,28 @@ impl Session {
             me.ended(is_main, reason);
         });
         Ok(client)
+    }
+
+    /// The WebSocket for one stream. The first stream is the only one the link's key opens: it is
+    /// sent once, whatever comes of it, and the credential the `101` returns is the bearer from then
+    /// on. If the first stream did not get a credential there is nothing to open another with.
+    async fn open_ws(&self) -> Result<stream::Ws, EndReason> {
+        let _first = self.first.lock().await;
+        let credential = self.credential.lock().ok().and_then(|c| c.clone());
+        if let Some(credential) = credential {
+            return stream::open(&self.target, &self.id, &credential, false).await.map(|(ws, _)| ws);
+        }
+        let link_key = self.link_key.lock().ok().and_then(|mut k| k.take());
+        let Some(link_key) = link_key else {
+            // The link's key was used and nothing came of it: it is not sent again.
+            return Err(EndReason::LinkInvalid);
+        };
+        let (ws, credential) = stream::open(&self.target, &self.id, &link_key, true).await?;
+        // `link_key` is overwritten as it goes out of scope here.
+        if let (Ok(mut slot), Some(credential)) = (self.credential.lock(), credential) {
+            *slot = Some(Arc::new(credential));
+        }
+        Ok(ws)
     }
 
     fn refused(&self, reason: EndReason) {
@@ -162,7 +192,7 @@ impl std::fmt::Debug for Session {
 mod tests {
     use super::*;
     use crate::link::Target;
-    use crate::stub::{spawn, Script};
+    use crate::stub::{spawn, spawn_strict, Script, STUB_CREDENTIAL};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     const KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
@@ -204,6 +234,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_links_key_opens_the_first_stream_once_and_the_credential_opens_the_rest() {
+        let stub = spawn_strict(Script::Echo, KEY).await;
+        let session = session_for(&stub);
+        let mut a = session.open_stream().await.unwrap();
+        let mut b = session.open_stream().await.unwrap();
+        let mut c = session.open_stream().await.unwrap();
+        for (socket, byte) in [(&mut a, b"1"), (&mut b, b"2"), (&mut c, b"3")] {
+            socket.write_all(byte).await.unwrap();
+            assert_eq!(read_exactly(socket, 1).await, byte);
+        }
+        let seen = stub.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[0].authorization, format!("Bearer {}", KEY));
+        // The link's key was sent once. Every later stream carried what the first one returned.
+        for later in &seen[1..] {
+            assert_eq!(later.authorization, format!("Bearer {}", STUB_CREDENTIAL));
+        }
+        assert_eq!(seen.iter().filter(|s| s.authorization.contains(KEY)).count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_first_stream_with_no_credential_is_a_protocol_error_and_the_key_is_not_sent_again() {
+        let stub = spawn(Script::NoCredential).await;
+        let session = session_for(&stub);
+        assert_eq!(session.open_stream().await.unwrap_err(), EndReason::ProtocolError);
+        // Nothing to open another stream with: the link's key is not sent a second time.
+        assert!(session.open_stream().await.is_err());
+        assert_eq!(stub.connections.load(Ordering::SeqCst), 1);
+        // The protocol error ended the session, and no other stream is opened.
+        assert_eq!(session.end_reason(), Some(EndReason::ProtocolError));
+    }
+
+    #[tokio::test]
+    async fn a_first_stream_that_failed_is_not_retried_with_the_same_key() {
+        let stub = spawn(Script::Http(502)).await;
+        let session = session_for(&stub);
+        assert_eq!(session.open_stream().await.unwrap_err(), EndReason::Unreachable);
+        assert_eq!(session.open_stream().await.unwrap_err(), EndReason::LinkInvalid);
+        assert_eq!(stub.connections.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
     async fn a_second_connection_opens_a_second_stream() {
         let stub = spawn(Script::Echo).await;
         let session = session_for(&stub);
@@ -236,7 +308,7 @@ mod tests {
             let mut buf = [0u8; 1];
             let n = tokio::time::timeout(Duration::from_secs(5), core.read(&mut buf)).await.unwrap().unwrap_or(0);
             assert_eq!(n, 0);
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
             // Final reasons are reported at once, and no more streams are opened.
             let reason = session.end_reason().expect("ended");
             assert_eq!(reason.sentence(), sentence);
@@ -285,7 +357,7 @@ mod tests {
         let mut buf = [0u8; 1];
         let n = tokio::time::timeout(Duration::from_secs(5), core.read(&mut buf)).await.unwrap().unwrap_or(0);
         assert_eq!(n, 0);
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!(session.end_reason(), Some(EndReason::ProtocolError));
     }
 

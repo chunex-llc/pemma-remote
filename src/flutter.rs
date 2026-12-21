@@ -1015,6 +1015,8 @@ impl InvokeUiSession for FlutterHandler {
             return;
         }
         let has_retry = if retry { "true" } else { "" };
+        // Pemma Support: a host can write the text of a message box, never a link in it.
+        let link = if crate::pemma_viewer::is_viewer_mode() { "" } else { link };
         self.push_event(
             "msgbox",
             &[

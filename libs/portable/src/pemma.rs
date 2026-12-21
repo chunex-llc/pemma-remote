@@ -34,6 +34,15 @@ pub fn out(text: &str) {
     let _ = writeln!(std::io::stdout(), "{}", text);
 }
 
+/// Overwrites a string's bytes (a link has a key in it). Copies the system makes are out of reach.
+pub fn zero_string(text: &mut String) {
+    // SAFETY: zero bytes are valid UTF-8.
+    for byte in unsafe { text.as_bytes_mut() } {
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    text.clear();
+}
+
 /// Whether `args` ask for the version and nothing else is wanted.
 pub fn wants_version(args: &[String]) -> bool {
     args.first().map(String::as_str) == Some("--version")

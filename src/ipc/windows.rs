@@ -155,6 +155,11 @@ pub(super) fn ensure_cm_server(client: &ConnectionClient) -> ResultType<()> {
         bail!("The connection manager pipe is served by an account that is not SYSTEM or the session's user");
     }
     super::ipc_auth::ensure_peer_executable_matches_current_by_pid_opt(Some(pid), "_cm")?;
+    // Pemma Support: the host (SYSTEM) speaks only to the banner it started itself for this
+    // session, by the process id it holds, not to any process that serves the pipe.
+    if platform::is_root() && crate::pemma::banner_pid() != Some(pid) {
+        bail!("{}{}", crate::pemma::STRAY_BANNER, pid);
+    }
     Ok(())
 }
 

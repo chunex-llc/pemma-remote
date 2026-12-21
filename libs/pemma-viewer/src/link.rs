@@ -8,16 +8,22 @@
 
 use std::fmt;
 
-/// The only host that is accepted by name; any host under `pemma.ai` or `pemma.com` is accepted as
-/// well (see [`host_is_pemmas`]).
-pub const SERVER: &str = "remotesupport.pemma.com";
+/// The servers a viewer will connect to, exactly: Pemma's, and the one Pemma's development holder
+/// uses. Nothing else, and not "any host under a Pemma domain": a name under a domain is only as
+/// good as everything that can serve one, and a viewer connects to its server at once.
+pub const SERVERS: [&str; 2] = ["remotesupport.pemma.com", "pipe.pemma.ai"];
+/// The main one.
+pub const SERVER: &str = SERVERS[0];
 
 const MAX_LINK_LEN: usize = 512;
 const SESSION_PREFIX: &str = "rs_";
 const KEY_CHARS: usize = 43;
 
-/// The key of one session: 32 bytes as 43 base64url characters. Kept as the text the server wants
-/// in `Authorization: Bearer`; no `Display`, and `Debug` says nothing; overwritten when dropped.
+/// A key: 32 bytes as 43 base64url characters (the link's key, and the credential a stream's
+/// upgrade returns). Kept as the text the server wants in `Authorization: Bearer`; no `Display`, and
+/// `Debug` says nothing. This copy is overwritten when it is dropped; copies the standard library,
+/// the HTTP and TLS libraries and the operating system make of what is sent are not under this
+/// crate's control.
 pub struct ViewerKey(Vec<u8>);
 
 impl ViewerKey {
@@ -178,31 +184,9 @@ fn parse_key(text: &str) -> Result<ViewerKey, LinkError> {
     Ok(ViewerKey(bytes.to_vec()))
 }
 
-/// Whether `host` is the Pemma server or a host under Pemma's domains: exactly
-/// `remotesupport.pemma.com`, or any name with at least one more label before `pemma.ai` or
-/// `pemma.com`. Lowercase letters, digits and hyphens in labels; no IP address, port or trailing
-/// dot.
+/// Whether `host` is one of [`SERVERS`], exactly (compared in lowercase, which the caller does).
 pub fn host_is_pemmas(host: &str) -> bool {
-    if host.is_empty() || host.len() > 253 {
-        return false;
-    }
-    if !host.split('.').all(valid_label) {
-        return false;
-    }
-    if host == SERVER {
-        return true;
-    }
-    [".pemma.ai", ".pemma.com"]
-        .iter()
-        .any(|suffix| host.len() > suffix.len() && host.ends_with(suffix))
-}
-
-fn valid_label(label: &str) -> bool {
-    !label.is_empty()
-        && label.len() <= 63
-        && !label.starts_with('-')
-        && !label.ends_with('-')
-        && label.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    SERVERS.contains(&host)
 }
 
 fn parse_server(text: &str) -> Result<Target, LinkError> {
@@ -294,31 +278,41 @@ mod tests {
     }
 
     #[test]
-    fn the_server_is_pinned_to_pemma() {
-        for ok in [
-            "remotesupport.pemma.com",
-            "REMOTESUPPORT.PEMMA.COM",
-            "remote.pemma.ai",
-            "a.b.pemma.com",
-            "x-1.pemma.ai",
-        ] {
+    fn the_server_is_pinned_to_an_exact_list() {
+        for ok in ["remotesupport.pemma.com", "REMOTESUPPORT.PEMMA.COM", "pipe.pemma.ai", "Pipe.Pemma.AI"] {
             assert!(parse_link(&link(ok, "rs_a", KEY)).is_ok(), "{}", ok);
         }
         for bad in [
+            // Other names under Pemma's domains: a subdomain someone else can serve is not Pemma.
+            "remote.pemma.ai",
+            "a.pemma.com",
+            "x.y.pemma.ai",
+            "pipe.pemma.com",
+            "remotesupport.pemma.ai",
+            "www.pemma.com",
+            "evil.remotesupport.pemma.com",
+            "evil.pipe.pemma.ai",
+            // The bare domains.
             "pemma.com",
             "pemma.ai",
+            // Near misses.
             "evilpemma.com",
+            "xpipe.pemma.ai",
             "pemma.com.evil.com",
             "remotesupport.pemma.com.evil.com",
+            "pipe.pemma.ai.evil.com",
             "remotesupport.pemma.com:443",
             "remotesupport.pemma.com:8443",
+            "pipe.pemma.ai:443",
             "remotesupport.pemma.com.",
+            "remotesupport-pemma.com",
+            "remotesupport.pemma.co",
+            "remotesupport.pemma.org",
             ".pemma.com",
             "a..pemma.com",
             "-a.pemma.com",
-            "a-.pemma.com",
             "a_b.pemma.com",
-            "remotesupport.pemma.org",
+            "remotesupport.p\u{435}mma.com",
             "localhost",
             "localhost:8080",
             "127.0.0.1",

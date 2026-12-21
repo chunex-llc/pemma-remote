@@ -78,17 +78,35 @@ Future<void> runPemmaViewer({String? link}) async {
   }
   await windowManager.hide();
   _watchWindows(opened.id);
-  if (isMacOS) {
-    // The app is already running when a second link is opened.
-    uriLinkStream.listen((Uri? uri) async {
-      final text = uri?.toString();
-      if (!isPemmaViewerLink(text)) return;
-      final again = parsePemmaOpened(bind.pemmaViewerOpenLink(link: text!));
-      if (again.id.isNotEmpty) {
-        await rustDeskWinManager.newRemoteDesktop(again.id);
-      }
-    }, onError: (_) {});
-  }
+  if (isMacOS) listenForPemmaViewerLinks();
+}
+
+var _listening = false;
+
+/// On a Mac the app is opened for a Remote link, and a link can come while it is running (a viewer
+/// is open, or the small window). Each becomes a session of its own, in a window of its own, titled
+/// with its own PC's name. Only links of the viewer's scheme are taken; the link is never printed.
+void listenForPemmaViewerLinks() {
+  if (_listening) return;
+  _listening = true;
+  uriLinkStream.listen((Uri? uri) async {
+    final link = uri?.toString();
+    if (!isPemmaViewerLink(link)) return;
+    final opened = parsePemmaOpened(bind.pemmaViewerOpenLink(link: link!));
+    if (opened.id.isEmpty) {
+      // A salon's Mac, or a link that is not valid: a sentence, and nothing connects.
+      final sentence = opened.error.isEmpty
+          ? 'This is not a Pemma Remote link. Start Remote in again from Pemma.'
+          : opened.error;
+      await _showSmallWindow(PemmaViewerMessageView(message: sentence, onClose: () => exit(0)));
+      return;
+    }
+    kPemmaViewerMode = true;
+    try {
+      await rustDeskWinManager.newRemoteDesktop(opened.id);
+      _watchWindows(opened.id);
+    } catch (_) {}
+  }, onError: (_) {});
 }
 
 Future<void> _showSmallWindow(Widget view) async {
@@ -113,7 +131,11 @@ Future<void> _showSmallWindow(Widget view) async {
 
 /// When the last window the viewer made is closed, the viewer is over: its sessions end and the
 /// process exits (the main window is hidden, so nothing else would).
+var _watching = false;
+
 void _watchWindows(String firstId) {
+  if (_watching) return;
+  _watching = true;
   var seen = false;
   Timer.periodic(const Duration(seconds: 1), (_) async {
     final ids = await DesktopMultiWindow.getAllSubWindowIds();

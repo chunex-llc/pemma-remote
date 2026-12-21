@@ -24,3 +24,12 @@ pub mod stub;
 pub use link::{parse_link, LinkError, ViewerKey, ViewerLink};
 pub use messages::EndReason;
 pub use session::Session;
+
+/// Caps the log level at `debug`, for good measure: the WebSocket library prints a whole request at
+/// `trace`, `Authorization` header included. A viewer calls this before its logger starts and again
+/// when it becomes a viewer, whatever `RUST_LOG` said.
+pub fn clamp_log_level() {
+    if log::max_level() > log::LevelFilter::Debug {
+        log::set_max_level(log::LevelFilter::Debug);
+    }
+}

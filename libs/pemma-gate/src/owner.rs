@@ -134,6 +134,15 @@ pub(crate) fn check_folder_for_user(path: &Path) -> Check {
     win::check_object_for_user(dir.as_raw_handle() as _, win::Kind::Folder).map_err(|why| why.for_folder())
 }
 
+/// A folder above a program: nobody but the user, SYSTEM, Administrators (and Windows' own installer)
+/// can replace what is under it (Windows).
+#[cfg(windows)]
+pub(crate) fn check_ancestor_for_user(path: &Path) -> Check {
+    use std::os::windows::io::AsRawHandle;
+    let dir = win::open_folder(path)?;
+    win::check_ancestor_for_user(dir.as_raw_handle() as _).map_err(|why| why.for_folder())
+}
+
 /// A file only the current user, SYSTEM and Administrators can change (Windows).
 #[cfg(windows)]
 pub(crate) fn check_file_for_user(file: &File) -> Check {
@@ -393,14 +402,46 @@ pub(crate) mod win {
     /// [`dacl_is_safe`], where `user` (if given) may also be a writer: the account that runs a viewer
     /// writes its own folder.
     fn dacl_is_safe_for(dacl: *mut winapi::um::winnt::ACL, kind: Kind, user: Option<PSID>) -> Result<(), Why> {
-        // A NULL DACL grants everyone everything.
-        if dacl.is_null() {
-            return Err(Why::NullDacl);
-        }
         let dangerous = match kind {
             Kind::File => FILE_WRITE,
             Kind::Folder => FOLDER_WRITE,
         };
+        dacl_is_safe_masked(dacl, dangerous, user, false)
+    }
+
+    /// Whether `sid` is TrustedInstaller, which owns and can change Windows' own folders.
+    fn is_windows_installer(sid: PSID) -> bool {
+        use winapi::shared::sddl::ConvertStringSidToSidW;
+        let text: Vec<u16> = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut installer: PSID = null_mut();
+        unsafe {
+            let same = ConvertStringSidToSidW(text.as_ptr(), &mut installer) != 0 && EqualSid(installer, sid) != 0;
+            if !installer.is_null() {
+                LocalFree(installer as _);
+            }
+            same
+        }
+    }
+
+    /// What would let someone replace or rename what is under a folder (a folder above a program):
+    /// delete it or a child of it, change its permissions or owner. Making new entries in it is
+    /// not among them.
+    const REPLACE_RISK: u32 = FILE_DELETE_CHILD | DELETE | WRITE_DAC | WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL;
+
+    /// [`dacl_is_safe_for`] with the rights that count given.
+    fn dacl_is_safe_masked(
+        dacl: *mut winapi::um::winnt::ACL,
+        dangerous: u32,
+        user: Option<PSID>,
+        installer_ok: bool,
+    ) -> Result<(), Why> {
+        // A NULL DACL grants everyone everything.
+        if dacl.is_null() {
+            return Err(Why::NullDacl);
+        }
         let mut size: ACL_SIZE_INFORMATION = unsafe { zeroed() };
         const ACL_SIZE_INFORMATION_CLASS: u32 = 2;
         let ok = unsafe {
@@ -440,7 +481,7 @@ pub(crate) mod win {
             // The SID starts at `sid_start`, 8 bytes in; derive the pointer from the whole ACE.
             let sid = unsafe { (ace as *const u8).add(8) } as PSID;
             let is_user = user.map_or(false, |u| unsafe { EqualSid(u, sid) } != 0);
-            if !is_trusted_sid(sid) && !is_user {
+            if !is_trusted_sid(sid) && !is_user && !(installer_ok && is_windows_installer(sid)) {
                 return Err(Why::WritableBy(allowed.mask, header.ace_flags));
             }
         }
@@ -555,6 +596,45 @@ pub(crate) mod win {
             CloseHandle(token);
             out
         }
+    }
+
+    /// A folder above a program: owned by SYSTEM, Administrators, TrustedInstaller (Windows' own) or
+    /// the user, and nobody else can delete it, delete what is in it, or change its permissions or
+    /// owner (which is what would let them swap the program for another).
+    pub(crate) fn check_ancestor_for_user(handle: HANDLE) -> Result<(), Why> {
+        let mut user = current_user_sid().ok_or(Why::CannotRead)?;
+        let user_sid = user.as_mut_ptr() as PSID;
+        let mut owner: PSID = null_mut();
+        let mut dacl: *mut winapi::um::winnt::ACL = null_mut();
+        let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+        let status = unsafe {
+            GetSecurityInfo(
+                handle,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &mut owner,
+                null_mut(),
+                &mut dacl,
+                null_mut(),
+                &mut descriptor,
+            )
+        };
+        if status != 0 {
+            return Err(Why::CannotRead);
+        }
+        let result = (|| {
+            let is_installer = !owner.is_null() && is_windows_installer(owner);
+            let trusted_owner = !owner.is_null()
+                && (is_trusted_sid(owner) || is_installer || unsafe { EqualSid(user_sid, owner) } != 0);
+            if !trusted_owner {
+                return Err(Why::Owner);
+            }
+            // TrustedInstaller may also be among the writers (it owns and can change Windows' own
+            // folders): not a stranger.
+            dacl_is_safe_masked(dacl, REPLACE_RISK, Some(user_sid), true)
+        })();
+        unsafe { LocalFree(descriptor as _) };
+        result
     }
 
     /// Like `check_object`, but the account running this process may own the object and write it

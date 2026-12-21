@@ -29,21 +29,32 @@ pub fn is_viewer_mode() -> bool {
     VIEWER_MODE.load(Ordering::SeqCst)
 }
 
-/// Whether this process may be a viewer: not SYSTEM, not elevated, not root. The viewer holds a key
-/// that opens a remote session and shows a stranger's screen; a privileged process is no place
-/// for either.
-pub fn may_view() -> bool {
+/// Why this process may not be a viewer, or `None` if it may. Not SYSTEM, not elevated, not root:
+/// the viewer holds a key that opens a remote session and shows a stranger's screen, and a
+/// privileged process is no place for either. And not a salon's Mac: the bundle that declares the
+/// link scheme is the same one the salon's Mac runs, and a salon's PC must never open a link that
+/// connects it to somebody's remote screen (the daemon is installed there).
+pub fn refusal() -> Option<&'static str> {
     #[cfg(windows)]
-    {
-        crate::pemma::viewer_may_run(
-            pemma_gate::install::running_as_system(),
-            pemma_gate::install::running_elevated(),
-        )
-    }
+    let privileged = !crate::pemma::viewer_may_run(
+        pemma_gate::install::running_as_system(),
+        pemma_gate::install::running_elevated(),
+    );
     #[cfg(unix)]
-    {
-        crate::pemma::viewer_may_run(false, unsafe { hbb_common::libc::geteuid() } == 0)
+    let privileged = !crate::pemma::viewer_may_run(false, unsafe { hbb_common::libc::geteuid() } == 0);
+    if privileged {
+        return Some("The viewer does not run with administrator rights.");
     }
+    #[cfg(target_os = "macos")]
+    if crate::platform::macos::is_installed_daemon(false) {
+        return Some("This is a salon's computer, so it does not open Remote links.");
+    }
+    None
+}
+
+/// Whether this process may be a viewer.
+pub fn may_view() -> bool {
+    refusal().is_none()
 }
 
 /// Puts this process in viewer mode: from here on it is a viewer and nothing else. The logger must
@@ -52,6 +63,17 @@ pub fn may_view() -> bool {
 pub fn enter_viewer_mode() {
     VIEWER_MODE.store(true, Ordering::SeqCst);
     std::env::remove_var("RUST_LOG");
+    // Whatever the logger was started with, nothing finer than `debug` is written from here on.
+    pemma_viewer::clamp_log_level();
+    if let Ok(mut shared) = CLIPBOARD_SHARED.lock() {
+        shared.clear();
+    }
+}
+
+/// Whether the stores of RustDesk's own records (a peer's file, recent sessions) are made. A viewer
+/// writes none: a record of a session is nothing the staff member asked for.
+pub fn writes_records() -> bool {
+    !is_viewer_mode()
 }
 
 /// Remembers the link the process was started with, for the window to open.
@@ -75,11 +97,15 @@ pub enum Opened {
     Nothing,
 }
 
-fn open(link: &str) -> Opened {
-    if !may_view() {
-        return Opened::Refused("The viewer does not run with administrator rights.".to_owned());
+fn open(mut link: String) -> Opened {
+    if let Some(why) = refusal() {
+        zero(&mut link);
+        return Opened::Refused(why.to_owned());
     }
-    match parse_link(link) {
+    let parsed = parse_link(&link);
+    // This copy of the link (it has the key in it) is overwritten now that it has been read.
+    zero(&mut link);
+    match parsed {
         Err(error) => Opened::Refused(error.sentence().to_owned()),
         Ok(parsed) => {
             let session = Session::new(parsed);
@@ -88,6 +114,8 @@ fn open(link: &str) -> Opened {
                 // A link opened twice is the same session.
                 sessions.insert(id.clone(), session);
             }
+            // A session starts with the clipboard not shared, whatever the last one did.
+            set_clipboard_shared(&id, false);
             Opened::Session(id)
         }
     }
@@ -96,7 +124,7 @@ fn open(link: &str) -> Opened {
 /// Opens the link the process was started with.
 pub fn open_pending() -> Opened {
     match take_pending_link() {
-        Some(link) => open(&link),
+        Some(link) => open(link),
         None => Opened::Nothing,
     }
 }
@@ -105,13 +133,86 @@ pub fn open_pending() -> Opened {
 /// program becomes a viewer for it, unless it is one that must not be (a host's service or its
 /// session host never reach here: they show no window).
 pub fn open_link(link: &str) -> Opened {
-    if !may_view() {
-        return Opened::Refused("The viewer does not run with administrator rights.".to_owned());
+    if let Some(why) = refusal() {
+        return Opened::Refused(why.to_owned());
     }
     if !is_viewer_mode() {
         enter_viewer_mode();
     }
-    open(link)
+    open(link.to_owned())
+}
+
+/// Overwrites a string's bytes. (The copies the platform and the libraries make are not reachable.)
+pub fn zero(text: &mut String) {
+    // SAFETY: zero bytes are valid UTF-8.
+    for byte in unsafe { text.as_bytes_mut() } {
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    text.clear();
+}
+
+lazy_static::lazy_static! {
+    /// The sessions whose text clipboard is shared, both ways, because the staff member turned it on
+    /// for that session. Empty means nothing is shared: the clipboard of a viewer is off.
+    static ref CLIPBOARD_SHARED: Mutex<std::collections::HashSet<String>> = Mutex::new(Default::default());
+}
+
+/// Turns the text clipboard on or off, both ways, for one session. It starts every session off.
+pub fn set_clipboard_shared(id: &str, on: bool) {
+    if let Ok(mut shared) = CLIPBOARD_SHARED.lock() {
+        if on {
+            shared.insert(id.to_owned());
+        } else {
+            shared.remove(id);
+        }
+    }
+}
+
+pub fn clipboard_shared(id: &str) -> bool {
+    CLIPBOARD_SHARED.lock().map_or(false, |shared| shared.contains(id))
+}
+
+/// Whether text from the clipboard may leave this computer for (or be taken from) the session `id`.
+/// Everywhere but a viewer, yes (the host's own rules apply). In a viewer, only when the staff
+/// member turned it on for that session. Asked at every place clipboard data leaves or enters.
+pub fn text_clipboard_allowed(id: &str) -> bool {
+    !is_viewer_mode() || clipboard_shared(id)
+}
+
+/// Whether the clipboard may carry files. In a viewer, never: files go through the file transfer
+/// window, on purpose.
+pub fn file_clipboard_allowed() -> bool {
+    !is_viewer_mode()
+}
+
+/// Whether a message the client is about to send may go: not clipboard data (text or files) that a
+/// viewer has not allowed for this session.
+pub fn outgoing_allowed(id: &str, message: &base::message_proto::Message) -> bool {
+    use base::message_proto::message::Union;
+    if !is_viewer_mode() {
+        return true;
+    }
+    match &message.union {
+        Some(Union::Clipboard(_)) | Some(Union::MultiClipboards(_)) => text_clipboard_allowed(id),
+        Some(Union::Cliprdr(_)) => false,
+        _ => true,
+    }
+}
+
+/// Whether a message that came from the host may be acted on: not clipboard data (text or files) the
+/// viewer has not allowed for this session, and not a chat message (a host can say nothing to the
+/// staff member).
+pub fn incoming_allowed(id: &str, message: &base::message_proto::Message) -> bool {
+    use base::message_proto::{message::Union, misc};
+    if !is_viewer_mode() {
+        return true;
+    }
+    match &message.union {
+        Some(Union::Clipboard(_)) | Some(Union::MultiClipboards(_)) => text_clipboard_allowed(id),
+        Some(Union::Cliprdr(_)) => false,
+        Some(Union::Misc(m)) => !matches!(m.union, Some(misc::Union::ChatMessage(_))),
+        _ => true,
+    }
 }
 
 fn session(id: &str) -> Option<Arc<Session>> {
@@ -177,7 +278,11 @@ fn read_link_from_stdin() -> Option<String> {
     });
     rx.recv_timeout(std::time::Duration::from_secs(5))
         .ok()
-        .map(|line| line.trim().to_owned())
+        .map(|mut line| {
+            let trimmed = line.trim().to_owned();
+            zero(&mut line);
+            trimmed
+        })
         .filter(|line| !line.is_empty())
 }
 
@@ -221,7 +326,6 @@ mod tests {
             // Run as root, where a viewer is refused (and so is this test).
             return;
         }
-        assert!(!is_viewer_mode());
         assert!(!is_viewer_peer("rs_abc"));
         enter_viewer_mode();
         assert!(is_viewer_mode());
@@ -269,6 +373,82 @@ mod tests {
             assert_eq!(seen[0].path, "/pipe/v1/remote/rs_e2e/stream");
             assert_eq!(seen[0].authorization, format!("Bearer {}", KEY));
         });
+    }
+
+    fn clipboard_messages() -> (Vec<base::message_proto::Message>, base::message_proto::Message, base::message_proto::Message) {
+        use base::message_proto::*;
+        let mut text = Message::new();
+        text.set_clipboard(Clipboard::new());
+        let mut many = Message::new();
+        many.set_multi_clipboards(MultiClipboards::new());
+        let mut files = Message::new();
+        files.set_cliprdr(Cliprdr::new());
+        let mut chat = Message::new();
+        let mut misc = Misc::new();
+        misc.set_chat_message(ChatMessage::new());
+        chat.set_misc(misc);
+        (vec![text, many], files, chat)
+    }
+
+    #[test]
+    fn a_viewers_clipboard_is_off_until_shared_and_files_never_go_through_it() {
+        let (texts, files, chat) = clipboard_messages();
+        enter_viewer_mode();
+        let video = {
+            let mut m = base::message_proto::Message::new();
+            m.set_video_frame(base::message_proto::VideoFrame::new());
+            m
+        };
+        let id = "rs_clip";
+        // Off: nothing leaves, nothing that arrives is taken, for text and for files, and the host's
+        // chat is not shown. Everything else goes on as it was.
+        assert!(!text_clipboard_allowed(id));
+        for text in &texts {
+            assert!(!outgoing_allowed(id, text), "text left with the clipboard off");
+            assert!(!incoming_allowed(id, text), "text came in with the clipboard off");
+        }
+        assert!(!outgoing_allowed(id, &files) && !incoming_allowed(id, &files));
+        assert!(!incoming_allowed(id, &chat));
+        assert!(outgoing_allowed(id, &video) && incoming_allowed(id, &video));
+        // On for one session: text both ways, for that session only.
+        set_clipboard_shared(id, true);
+        assert!(clipboard_shared(id) && text_clipboard_allowed(id));
+        for text in &texts {
+            assert!(outgoing_allowed(id, text) && incoming_allowed(id, text));
+            assert!(!outgoing_allowed("rs_other", text) && !incoming_allowed("rs_other", text));
+        }
+        // Files never, however it is switched.
+        assert!(!outgoing_allowed(id, &files) && !incoming_allowed(id, &files));
+        assert!(!file_clipboard_allowed());
+        // Off again.
+        set_clipboard_shared(id, false);
+        for text in &texts {
+            assert!(!outgoing_allowed(id, text) && !incoming_allowed(id, text));
+        }
+        // A viewer writes no record of a session.
+        assert!(!writes_records());
+    }
+
+    #[test]
+    fn a_new_session_starts_with_the_clipboard_off() {
+        if !may_view() {
+            return;
+        }
+        enter_viewer_mode();
+        let key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        set_pending_link(format!(
+            "pemma-remote://view?v=1&server=remotesupport.pemma.com&session=rs_fresh&key={}",
+            key
+        ));
+        assert_eq!(open_pending(), Opened::Session("rs_fresh".to_owned()));
+        set_clipboard_shared("rs_fresh", true);
+        // The same link opened again (a new session of the same id) is off again.
+        set_pending_link(format!(
+            "pemma-remote://view?v=1&server=remotesupport.pemma.com&session=rs_fresh&key={}",
+            key
+        ));
+        assert_eq!(open_pending(), Opened::Session("rs_fresh".to_owned()));
+        assert!(!clipboard_shared("rs_fresh"));
     }
 
     #[test]

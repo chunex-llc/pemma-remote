@@ -2223,7 +2223,6 @@ StreamSubscription? listenUniLinks({handleByFlutter = true}) {
   }
 
   final sub = uriLinkStream.listen((Uri? uri) {
-    debugPrint("A uri was received: $uri. handleByFlutter $handleByFlutter");
     if (uri != null) {
       if (handleByFlutter) {
         handleUriLink(uri: uri);
@@ -2234,7 +2233,7 @@ StreamSubscription? listenUniLinks({handleByFlutter = true}) {
       print("uni listen error: uri is empty.");
     }
   }, onError: (err) {
-    print("uni links error: $err");
+    print("uni links error");
   });
   return sub;
 }
@@ -3346,7 +3345,7 @@ String getDesktopTabLabel(String peerId, String alias) {
     try {
       final config = jsonDecode(bind.mainGetPeerSync(id: peerId));
       final name = config['info']['hostname'];
-      if (name is String && name.isNotEmpty) return name;
+      if (name is String && pemmaSafeName(name).isNotEmpty) return pemmaSafeName(name);
     } catch (_) {}
     return kPemmaViewerPlaceholderName;
   }

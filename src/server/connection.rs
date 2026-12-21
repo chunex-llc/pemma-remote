@@ -6723,8 +6723,23 @@ async fn connect_banner() -> ResultType<ipc::ClientConnection> {
     use hbb_common::anyhow::anyhow;
 
     let mut stream = None;
-    if let Ok(s) = crate::ipc::connect(1000, "_cm").await {
-        stream = Some(s);
+    match crate::ipc::connect(1000, "_cm").await {
+        Ok(s) => stream = Some(s),
+        Err(error) => {
+            // A banner this host did not start is serving the pipe: it is ended, and the host
+            // starts its own below.
+            #[cfg(windows)]
+            if let Some(pid) = error
+                .to_string()
+                .strip_prefix(crate::pemma::STRAY_BANNER)
+                .and_then(|pid| pid.parse::<u32>().ok())
+            {
+                log::warn!("ending a banner this host did not start");
+                crate::pemma::end_stray_banner(pid);
+                sleep(0.5).await;
+            }
+            let _ = error;
+        }
     }
     if stream.is_none() {
         let args = vec!["--cm"];
