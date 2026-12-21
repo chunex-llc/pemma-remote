@@ -861,6 +861,10 @@ impl Connection<'_> {
                         }
                         ipc::Data::SwitchPermission{name, enabled} => {
                             log::info!("Change permission {} -> {}", name, enabled);
+                            // Pemma Support: a feature that is off stays off, whoever asks.
+                            if !crate::pemma::switch_allowed(&name, enabled) {
+                                continue;
+                            }
                             // Android broadcasts these to every connection; only remote sessions use them.
                             if (&name == "keyboard" || &name == "clipboard") && !conn.is_remote() {
                                 continue;
@@ -2523,7 +2527,7 @@ impl Connection<'_> {
             port_forward: self.port_forward_address.clone(),
             peer_id,
             name,
-            avatar: self.lr.avatar.clone(),
+            avatar: crate::pemma::sanitize_avatar(&self.lr.avatar),
             authorized,
             keyboard: self.keyboard,
             clipboard: self.clipboard,
@@ -8186,9 +8190,10 @@ mod test {
                         None,
                     ),
                     (msg(|m| m.set_terminal_action(TerminalAction::new())), None),
+                    // Pemma Support: "switch sides" would make this PC dial out.
                     (
                         misc_msg(|m| m.set_switch_sides_request(SwitchSidesRequest::new())),
-                        None,
+                        Some("misc.switch_sides_request"),
                     ),
                 ],
             ),

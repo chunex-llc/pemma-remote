@@ -18,6 +18,8 @@ use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::Mutex;
 
+use crate::owner;
+
 /// First four bytes of the frame; the last is the frame's version.
 pub const MAGIC: [u8; 4] = *b"PMT1";
 /// The token is 32 opaque bytes; its SHA-256 is `tokenSha256`.
@@ -30,6 +32,10 @@ pub const GATE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const MAX_SESSION_LIFETIME: Duration = Duration::from_secs(10 * 60);
 /// The file is a few hundred bytes; anything longer is not ours.
 const MAX_FILE_LEN: u64 = 4096;
+/// A file stamped later than now by more than this is not one the updater just wrote.
+const CLOCK_SLACK: Duration = Duration::from_secs(5);
+/// Connections that may wait at the gate at once; the rest are closed unread.
+pub const MAX_PENDING: usize = 32;
 
 /// Why a connection was turned away. Only logged, never sent.
 #[derive(Debug, PartialEq, Eq)]
@@ -40,6 +46,7 @@ pub enum Refused {
     /// The file is absent, not a plain file, too large, unreadable or not valid.
     NoSession(&'static str),
     Expired,
+    /// `expiresAt` is more than 10 minutes after the file was written, or after now.
     TooLong,
     WrongToken,
     /// The file could not be deleted, so the token could not be made one-time.
@@ -70,25 +77,84 @@ struct SessionFile {
     expires_at: String,
 }
 
+/// Who may own `session.json` and the folder it is in.
+///
+/// Anyone who can write the file can open a session, so the file is only believed when a trusted
+/// account owns it: SYSTEM or Administrators on Windows, root on Unix (and neither the file nor
+/// its folder is writable by group or others there).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trust {
+    /// SYSTEM or Administrators (Windows); root (Unix). What the host runs with.
+    System,
+    /// Owned by this Unix user. For tests only; the mode rules still apply.
+    #[cfg(unix)]
+    Uid(u32),
+    /// No owner check. For tests only.
+    #[doc(hidden)]
+    AnyOwner,
+}
+
+impl Trust {
+    /// The policy a test running as an ordinary user can satisfy.
+    #[doc(hidden)]
+    pub fn current_user_for_tests() -> Trust {
+        #[cfg(unix)]
+        {
+            Trust::Uid(unsafe { libc::geteuid() })
+        }
+        #[cfg(not(unix))]
+        {
+            Trust::AnyOwner
+        }
+    }
+}
+
+/// How a [`Gate`] behaves. [`GateOptions::default`] is what the host uses.
+#[derive(Clone, Copy, Debug)]
+pub struct GateOptions {
+    pub timeout: Duration,
+    pub trust: Trust,
+    pub max_pending: usize,
+}
+
+impl Default for GateOptions {
+    fn default() -> Self {
+        Self {
+            timeout: GATE_TIMEOUT,
+            trust: Trust::System,
+            max_pending: MAX_PENDING,
+        }
+    }
+}
+
 /// Checks connections against one session file.
 pub struct Gate {
     path: PathBuf,
     timeout: Duration,
+    trust: Trust,
+    max_pending: usize,
     /// Check-and-delete is one step, so two peers presenting the same token cannot both win.
     claim: Mutex<()>,
 }
 
 impl Gate {
     pub fn new(path: PathBuf) -> Arc<Self> {
-        Self::with_timeout(path, GATE_TIMEOUT)
+        Self::with_options(path, GateOptions::default())
     }
 
-    pub fn with_timeout(path: PathBuf, timeout: Duration) -> Arc<Self> {
+    pub fn with_options(path: PathBuf, options: GateOptions) -> Arc<Self> {
         Arc::new(Self {
             path,
-            timeout,
+            timeout: options.timeout,
+            trust: options.trust,
+            max_pending: options.max_pending.max(1),
             claim: Mutex::new(()),
         })
+    }
+
+    /// How many connections may wait at the gate at once.
+    pub fn max_pending(&self) -> usize {
+        self.max_pending
     }
 
     /// Reads the token frame from `stream` and admits or refuses it. On `Ok` the session file has
@@ -107,7 +173,8 @@ impl Gate {
 
         let _claim = self.claim.lock().await;
         let path = self.path.clone();
-        let session = tokio::task::spawn_blocking(move || read_session(&path))
+        let trust = self.trust;
+        let session = tokio::task::spawn_blocking(move || read_session(&path, trust))
             .await
             .map_err(|_| Refused::NoSession("reader failed"))??;
         let expected = parse_sha256_hex(&session.token_sha256)
@@ -129,7 +196,13 @@ impl Gate {
         if now >= expires_at {
             return Err(Refused::Expired);
         }
-        if expires_at > written + MAX_SESSION_LIFETIME.as_millis() as i64 {
+        let lifetime = MAX_SESSION_LIFETIME.as_millis() as i64;
+        // Both: at most 10 minutes after the write, and at most 10 minutes from now. A file
+        // stamped in the future cannot stretch the second.
+        if written > now + CLOCK_SLACK.as_millis() as i64 {
+            return Err(Refused::NoSession("modified in the future"));
+        }
+        if expires_at > written + lifetime || expires_at > now + lifetime {
             return Err(Refused::TooLong);
         }
         // One token, one session: the file must be gone before the peer is let in.
@@ -145,12 +218,17 @@ struct Session {
     written_ms: i64,
 }
 
-fn read_session(path: &Path) -> Result<Session, Refused> {
+fn read_session(path: &Path, trust: Trust) -> Result<Session, Refused> {
     let mut file = open_without_following_links(path)
         .map_err(|_| Refused::NoSession("cannot open"))?;
     let meta = file.metadata().map_err(|_| Refused::NoSession("cannot stat"))?;
     if !meta.is_file() || is_reparse_point(&meta) {
         return Err(Refused::NoSession("not a plain file"));
+    }
+    // Believe the file only if a trusted account owns it and the folder it is in.
+    owner::check_file(&file, &meta, trust).map_err(Refused::NoSession)?;
+    if let Some(folder) = path.parent() {
+        owner::check_folder(folder, trust).map_err(Refused::NoSession)?;
     }
     if meta.len() > MAX_FILE_LEN {
         return Err(Refused::NoSession("too large"));
@@ -181,9 +259,11 @@ fn read_session(path: &Path) -> Result<Session, Refused> {
 fn open_without_following_links(path: &Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     // O_NOFOLLOW: a link in place of the file fails the open.
+    // O_NONBLOCK: opening a FIFO in its place must not wait for a writer (it is refused as not a
+    // plain file once open).
     std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
 }
 

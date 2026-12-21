@@ -6,6 +6,22 @@ use tokio::net::{TcpListener, TcpStream};
 const TOKEN: [u8; TOKEN_LEN] = [0x5a; TOKEN_LEN];
 const OTHER_TOKEN: [u8; TOKEN_LEN] = [0xa5; TOKEN_LEN];
 
+/// A gate a test running as an ordinary user can satisfy: files it makes itself are trusted.
+fn gate(path: PathBuf) -> Arc<Gate> {
+    gate_with(path, GATE_TIMEOUT)
+}
+
+fn gate_with(path: PathBuf, timeout: Duration) -> Arc<Gate> {
+    Gate::with_options(
+        path,
+        GateOptions {
+            timeout,
+            trust: Trust::current_user_for_tests(),
+            max_pending: MAX_PENDING,
+        },
+    )
+}
+
 fn frame(token: &[u8]) -> Vec<u8> {
     let mut f = MAGIC.to_vec();
     f.extend_from_slice(token);
@@ -27,6 +43,11 @@ fn rfc3339(t: SystemTime) -> String {
 fn write_session_at(dir: &Path, json: &str, written: SystemTime) -> PathBuf {
     let path = dir.join("session.json");
     std::fs::write(&path, json).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
     let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
     file.set_modified(written).unwrap();
     path
@@ -60,7 +81,7 @@ async fn admit_bytes(gate: &Gate, bytes: &[u8]) -> Result<(), Refused> {
 async fn right_token_is_accepted_once_and_the_file_is_gone() {
     let dir = tempfile::tempdir().unwrap();
     let path = good_session(dir.path());
-    let gate = Gate::new(path.clone());
+    let gate = gate(path.clone());
     assert_eq!(admit_bytes(&gate, &frame(&TOKEN)).await, Ok(()));
     assert!(!path.exists(), "the file is deleted as the connection is accepted");
     // The same token again: nothing left to match.
@@ -73,7 +94,7 @@ async fn right_token_is_accepted_once_and_the_file_is_gone() {
 #[tokio::test]
 async fn only_the_frame_is_consumed() {
     let dir = tempfile::tempdir().unwrap();
-    let gate = Gate::new(good_session(dir.path()));
+    let gate = gate(good_session(dir.path()));
     let (mut client, mut server) = tokio::io::duplex(1024);
     let mut bytes = frame(&TOKEN);
     bytes.extend_from_slice(b"rustdesk handshake");
@@ -88,7 +109,7 @@ async fn only_the_frame_is_consumed() {
 async fn wrong_token_is_refused_and_the_session_survives() {
     let dir = tempfile::tempdir().unwrap();
     let path = good_session(dir.path());
-    let gate = Gate::new(path.clone());
+    let gate = gate(path.clone());
     assert_eq!(
         admit_bytes(&gate, &frame(&OTHER_TOKEN)).await,
         Err(Refused::WrongToken)
@@ -101,7 +122,7 @@ async fn wrong_token_is_refused_and_the_session_survives() {
 async fn bad_magic_and_short_frames_are_refused() {
     let dir = tempfile::tempdir().unwrap();
     let path = good_session(dir.path());
-    let gate = Gate::with_timeout(path.clone(), Duration::from_millis(200));
+    let gate = gate_with(path.clone(), Duration::from_millis(200));
     let mut wrong_magic = frame(&TOKEN);
     wrong_magic[3] = b'2';
     assert_eq!(admit_bytes(&gate, &wrong_magic).await, Err(Refused::BadMagic));
@@ -127,7 +148,7 @@ async fn expired_session_is_refused() {
         &session_json(&TOKEN, now - Duration::from_secs(2)),
         now - Duration::from_secs(120),
     );
-    let gate = Gate::new(path.clone());
+    let gate = gate(path.clone());
     assert_eq!(admit_bytes(&gate, &frame(&TOKEN)).await, Err(Refused::Expired));
 }
 
@@ -140,7 +161,7 @@ async fn expiry_more_than_ten_minutes_after_the_write_is_refused() {
         &session_json(&TOKEN, written + Duration::from_secs(10 * 60 + 2)),
         written,
     );
-    let gate = Gate::new(path.clone());
+    let gate = gate(path.clone());
     assert_eq!(admit_bytes(&gate, &frame(&TOKEN)).await, Err(Refused::TooLong));
     assert!(path.exists());
 }
@@ -156,7 +177,7 @@ async fn ten_minutes_exactly_is_allowed() {
         &session_json(&TOKEN, written + Duration::from_secs(10 * 60)),
         written,
     );
-    let gate = Gate::new(path);
+    let gate = gate(path);
     assert_eq!(admit_bytes(&gate, &frame(&TOKEN)).await, Ok(()));
 }
 
@@ -164,7 +185,7 @@ async fn ten_minutes_exactly_is_allowed() {
 async fn missing_or_malformed_files_are_refused() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("session.json");
-    let gate = Gate::new(path.clone());
+    let gate = gate(path.clone());
     // No file.
     assert!(matches!(
         admit_bytes(&gate, &frame(&TOKEN)).await,
@@ -223,7 +244,7 @@ async fn a_link_in_place_of_the_file_is_refused() {
     let real = good_session(dir.path());
     let link = dir.path().join("link.json");
     std::os::unix::fs::symlink(&real, &link).unwrap();
-    let gate = Gate::new(link);
+    let gate = gate(link);
     assert!(matches!(
         admit_bytes(&gate, &frame(&TOKEN)).await,
         Err(Refused::NoSession(_))
@@ -234,7 +255,7 @@ async fn a_link_in_place_of_the_file_is_refused() {
 #[tokio::test]
 async fn two_peers_with_the_same_token_admit_only_one() {
     let dir = tempfile::tempdir().unwrap();
-    let gate = Gate::new(good_session(dir.path()));
+    let gate = gate(good_session(dir.path()));
     let mut tasks = Vec::new();
     for _ in 0..8 {
         let gate = gate.clone();
@@ -272,7 +293,7 @@ use std::net::SocketAddr;
 #[tokio::test]
 async fn a_good_peer_over_tcp_is_handed_on_and_a_second_is_closed_without_a_word() {
     let dir = tempfile::tempdir().unwrap();
-    let gate = Gate::new(good_session(dir.path()));
+    let gate = gate(good_session(dir.path()));
     let (addr, mut admitted) = serve_for_test(gate).await;
 
     let mut first = TcpStream::connect(addr).await.unwrap();
@@ -301,7 +322,7 @@ async fn a_good_peer_over_tcp_is_handed_on_and_a_second_is_closed_without_a_word
 #[tokio::test]
 async fn a_silent_client_is_dropped_and_does_not_block_the_next() {
     let dir = tempfile::tempdir().unwrap();
-    let gate = Gate::with_timeout(good_session(dir.path()), Duration::from_millis(300));
+    let gate = gate_with(good_session(dir.path()), Duration::from_millis(300));
     let (addr, mut admitted) = serve_for_test(gate).await;
 
     // Connects and says nothing.
@@ -345,4 +366,231 @@ fn sha256_hex_parsing_is_strict() {
     assert!(parse_sha256_hex(&h.to_uppercase()).is_none());
     assert!(parse_sha256_hex(&h[1..]).is_none());
     assert!(parse_sha256_hex(&format!("{h}0")).is_none());
+}
+
+#[tokio::test]
+async fn a_file_expiring_more_than_ten_minutes_from_now_is_refused_even_if_stamped_ahead() {
+    let dir = tempfile::tempdir().unwrap();
+    // Written an hour from now with five minutes to live: within 10 minutes of its own stamp,
+    // but not within 10 minutes of the present. A future stamp cannot stretch the lifetime.
+    let stamp = SystemTime::now() + Duration::from_secs(3600);
+    let path = write_session_at(
+        dir.path(),
+        &session_json(&TOKEN, stamp + Duration::from_secs(300)),
+        stamp,
+    );
+    let gate = gate(path.clone());
+    assert!(admit_bytes(&gate, &frame(&TOKEN)).await.is_err());
+    assert!(path.exists());
+}
+
+#[tokio::test]
+async fn a_stamp_a_little_ahead_is_clock_slack_not_a_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    let stamp = SystemTime::now() + Duration::from_secs(2);
+    let path = write_session_at(
+        dir.path(),
+        &session_json(&TOKEN, stamp + Duration::from_secs(300)),
+        stamp,
+    );
+    assert_eq!(admit_bytes(&gate(path), &frame(&TOKEN)).await, Ok(()));
+}
+
+#[tokio::test]
+async fn at_most_the_cap_wait_at_the_gate_and_the_rest_are_closed_unread() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = good_session(dir.path());
+    let gate = Gate::with_options(
+        path,
+        GateOptions {
+            timeout: Duration::from_secs(2),
+            trust: Trust::current_user_for_tests(),
+            max_pending: 2,
+        },
+    );
+    let (addr, mut admitted) = serve_for_test(gate).await;
+    // Two silent clients fill the places.
+    let _a = TcpStream::connect(addr).await.unwrap();
+    let _b = TcpStream::connect(addr).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // A third is closed at once, without waiting for the timeout.
+    let mut third = TcpStream::connect(addr).await.unwrap();
+    let mut buf = Vec::new();
+    let n = tokio::time::timeout(Duration::from_millis(1500), third.read_to_end(&mut buf))
+        .await
+        .expect("a connection past the cap is closed at once")
+        .unwrap_or(0);
+    assert_eq!(n, 0);
+    // Once the places free up, a good client gets in.
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    let mut good = TcpStream::connect(addr).await.unwrap();
+    good.write_all(&frame(&TOKEN)).await.unwrap();
+    assert!(tokio::time::timeout(Duration::from_secs(5), admitted.recv())
+        .await
+        .unwrap()
+        .is_some());
+}
+
+#[cfg(unix)]
+mod unix_owner {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn set_mode(path: &Path, mode: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_file_writable_by_group_or_others_is_refused() {
+        for mode in [0o664, 0o666, 0o620, 0o602] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = good_session(dir.path());
+            set_mode(&path, mode);
+            assert_eq!(
+                admit_bytes(&gate(path.clone()), &frame(&TOKEN)).await,
+                Err(Refused::NoSession("the file is writable by group or others")),
+                "{:o}",
+                mode
+            );
+            assert!(path.exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_folder_writable_by_group_or_others_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = good_session(dir.path());
+        set_mode(dir.path(), 0o777);
+        assert_eq!(
+            admit_bytes(&gate(path.clone()), &frame(&TOKEN)).await,
+            Err(Refused::NoSession("the folder is writable by group or others"))
+        );
+        set_mode(dir.path(), 0o755);
+        assert_eq!(admit_bytes(&gate(path), &frame(&TOKEN)).await, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn a_file_or_folder_of_another_owner_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = good_session(dir.path());
+        let me = unsafe { libc::geteuid() };
+        let not_me = Gate::with_options(
+            path.clone(),
+            GateOptions {
+                trust: Trust::Uid(me.wrapping_add(1)),
+                ..GateOptions::default()
+            },
+        );
+        assert_eq!(
+            admit_bytes(&not_me, &frame(&TOKEN)).await,
+            Err(Refused::NoSession("the file is not owned by a trusted account"))
+        );
+        assert!(path.exists());
+    }
+
+    #[tokio::test]
+    async fn the_hosts_own_policy_wants_root_and_refuses_a_file_a_user_wrote() {
+        if unsafe { libc::geteuid() } == 0 {
+            return; // As root the files below would be root's own.
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = good_session(dir.path());
+        let host = Gate::new(path.clone());
+        assert_eq!(
+            admit_bytes(&host, &frame(&TOKEN)).await,
+            Err(Refused::NoSession("the file is not owned by a trusted account"))
+        );
+        assert!(path.exists());
+    }
+
+    #[tokio::test]
+    async fn a_fifo_in_place_of_the_file_does_not_hold_the_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        let c = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0);
+        let gate = gate(path);
+        let result = tokio::time::timeout(Duration::from_secs(3), admit_bytes(&gate, &frame(&TOKEN)))
+            .await
+            .expect("opening a FIFO must not block");
+        assert_eq!(result, Err(Refused::NoSession("not a plain file")));
+    }
+
+    #[tokio::test]
+    async fn a_symlinked_folder_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        good_session(&real);
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        // The file is reached through the link to its folder.
+        let gate = gate(link.join("session.json"));
+        assert_eq!(
+            admit_bytes(&gate, &frame(&TOKEN)).await,
+            Err(Refused::NoSession("the folder is not a plain folder"))
+        );
+    }
+}
+
+#[cfg(windows)]
+mod windows_owner {
+    use super::*;
+    use crate::owner::win::*;
+    use std::os::windows::io::AsRawHandle;
+
+    /// A well-known SID, as the buffer `sid_is` compares against.
+    fn sid_of(kind: u32) -> Vec<u8> {
+        use winapi::um::securitybaseapi::CreateWellKnownSid;
+        let mut buf = vec![0u8; 68];
+        let mut len = 68u32;
+        let ok = unsafe {
+            CreateWellKnownSid(kind as _, std::ptr::null_mut(), buf.as_mut_ptr() as _, &mut len)
+        };
+        assert_ne!(ok, 0);
+        buf
+    }
+
+    #[test]
+    fn only_system_and_administrators_are_trusted_owners() {
+        let trusted = |kind| is_trusted_sid(sid_of(kind).as_mut_ptr() as _);
+        assert!(trusted(WIN_LOCAL_SYSTEM_SID));
+        assert!(trusted(WIN_BUILTIN_ADMINISTRATORS_SID));
+        assert!(!trusted(WIN_WORLD_SID));
+        assert!(!trusted(WIN_BUILTIN_USERS_SID));
+    }
+
+    #[test]
+    fn the_owner_of_an_open_file_and_folder_can_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f");
+        let file = std::fs::File::create(&path).unwrap();
+        // Who owns it depends on the account running the test; reading it must work.
+        owner_is_trusted(file.as_raw_handle() as _).unwrap();
+        let meta = file.metadata().unwrap();
+        // A folder check with no owner rule passes; with the host's rule it answers, either way.
+        assert_eq!(crate::owner::check_folder(dir.path(), Trust::AnyOwner), Ok(()));
+        let _ = crate::owner::check_folder(dir.path(), Trust::System);
+        let _ = crate::owner::check_file(&file, &meta, Trust::System);
+    }
+
+    #[test]
+    fn program_data_comes_from_the_shell() {
+        let base = program_data().expect("FOLDERID_ProgramData");
+        assert!(base.is_absolute());
+        assert!(crate::session_dir().starts_with(&base));
+    }
+
+    #[tokio::test]
+    async fn the_hosts_policy_decides_by_owner_not_by_who_asks() {
+        // Whatever account runs this test owns the file it makes; the host's policy must give the
+        // same answer as the owner check does for it.
+        let dir = tempfile::tempdir().unwrap();
+        let path = good_session(dir.path());
+        let file = std::fs::File::open(&path).unwrap();
+        let file_trusted = owner_is_trusted(file.as_raw_handle() as _).unwrap();
+        let dir_trusted = crate::owner::check_folder(dir.path(), Trust::System).is_ok();
+        let result = admit_bytes(&Gate::new(path), &frame(&TOKEN)).await;
+        assert_eq!(result.is_ok(), file_trusted && dir_trusted, "{:?}", result);
+    }
 }

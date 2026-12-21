@@ -16,6 +16,17 @@ use crate::server::{create_tcp_connection, new as new_server, ConnectionMeta, Se
 pub async fn run() -> ! {
     crate::server::check_zombie();
     let server = new_server();
+    // Only a privileged process holds the port. A `--server` an ordinary user started (the GUI's
+    // local hosting, a copy of the program run by hand) must not bind it: it could not be told
+    // from the service's host, and would receive a token meant for it.
+    if !is_privileged() {
+        log::error!(
+            "Pemma Support: not listening, this process is not the privileged service host"
+        );
+        loop {
+            hbb_common::tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+        }
+    }
     let listener = pemma_gate::bind_loopback().await;
     let gate = pemma_gate::Gate::new(pemma_gate::session_file());
     pemma_gate::serve(listener, gate, move |stream, addr| {
@@ -24,6 +35,18 @@ pub async fn run() -> ! {
     })
     .await;
     unreachable!("serve does not return");
+}
+
+/// LocalSystem on Windows, root elsewhere.
+fn is_privileged() -> bool {
+    #[cfg(windows)]
+    {
+        crate::platform::is_root()
+    }
+    #[cfg(not(windows))]
+    {
+        unsafe { hbb_common::libc::geteuid() == 0 }
+    }
 }
 
 /// A peer that passed the gate. The token was the authorisation, so RustDesk's own handshake runs
@@ -93,6 +116,43 @@ mod tests {
     }
 
     #[test]
+    fn switch_sides_is_not_allowed_in_a_remote_session() {
+        use base::message_proto::{message::Union, Message, Misc, SwitchSidesRequest};
+        let mut misc = Misc::new();
+        misc.set_switch_sides_request(SwitchSidesRequest::new());
+        let mut msg = Message::new();
+        msg.union = Some(Union::Misc(misc));
+        assert!(!remote_message_allowed(&msg));
+        let mut chat = Misc::new();
+        chat.set_close_reason("x".to_owned());
+        let mut ok = Message::new();
+        ok.union = Some(Union::Misc(chat));
+        assert!(remote_message_allowed(&ok));
+    }
+
+    #[test]
+    fn only_an_inline_image_survives_as_an_avatar() {
+        assert_eq!(sanitize_avatar("https://example.com/a.png"), "");
+        assert_eq!(sanitize_avatar("http://169.254.169.254/x"), "");
+        assert_eq!(sanitize_avatar("//host/a.png"), "");
+        assert_eq!(sanitize_avatar("file:///etc/passwd"), "");
+        assert_eq!(sanitize_avatar(""), "");
+        assert_eq!(
+            sanitize_avatar(" data:image/png;base64,AAAA "),
+            "data:image/png;base64,AAAA"
+        );
+        assert_eq!(sanitize_avatar("DATA:IMAGE/png;base64,AA"), "DATA:IMAGE/png;base64,AA");
+    }
+
+    #[test]
+    fn the_connection_window_cannot_switch_an_off_feature_on() {
+        assert!(!switch_allowed("audio", true));
+        assert!(switch_allowed("audio", false));
+        assert!(switch_allowed("keyboard", true));
+        assert!(switch_allowed("file", true));
+    }
+
+    #[test]
     fn voice_call_and_audio_are_not_allowed_in_a_remote_session() {
         use base::message_proto::{message::Union, AudioFrame, Message, VoiceCallRequest};
         let mut call = Message::new();
@@ -120,12 +180,48 @@ pub fn no_outside_network<T>() -> hbb_common::ResultType<T> {
 /// IP or ID allow-list. The login code checks this where it would ask for any of those.
 pub const GATE_IS_AUTHORISATION: bool = true;
 
-/// Messages of a remote-control session that are not Pemma's to allow: voice call (the peer's
-/// microphone to this PC, with its accept prompt) and the audio it carries.
+/// Messages of a remote-control session that are not Pemma's to allow:
+/// - voice call (the peer's microphone to this PC, with its accept prompt) and the audio it carries;
+/// - "switch sides", which makes this PC run `--connect` to an address the peer names and so dial
+///   out on the peer's say (the response half is refused with it).
 pub fn remote_message_allowed(msg: &base::message_proto::Message) -> bool {
-    use base::message_proto::message::Union;
-    !matches!(
-        msg.union,
-        Some(Union::VoiceCallRequest(_)) | Some(Union::VoiceCallResponse(_)) | Some(Union::AudioFrame(_))
-    )
+    use base::message_proto::{message::Union, misc};
+    match &msg.union {
+        Some(Union::VoiceCallRequest(_))
+        | Some(Union::VoiceCallResponse(_))
+        | Some(Union::AudioFrame(_))
+        | Some(Union::SwitchSidesResponse(_)) => false,
+        Some(Union::Misc(m)) => !matches!(
+            m.union,
+            Some(misc::Union::SwitchSidesRequest(_)) | Some(misc::Union::SwitchBack(_))
+        ),
+        _ => true,
+    }
+}
+
+/// The avatar a peer sends in its login. It reaches the connection window, which draws a
+/// `http(s)://` value by fetching it, so only an inline `data:` image is kept.
+pub fn sanitize_avatar(avatar: &str) -> String {
+    let trimmed = avatar.trim();
+    if trimmed.len() >= 11 && trimmed[..11].eq_ignore_ascii_case("data:image/") {
+        trimmed.to_owned()
+    } else {
+        String::new()
+    }
+}
+
+/// Whether the connection window may switch `name` on for a session: not a feature that is off.
+/// (The names are the ones `ipc::Data::SwitchPermission` carries.)
+pub fn switch_allowed(name: &str, enabled: bool) -> bool {
+    if !enabled {
+        return true;
+    }
+    let option = match name {
+        "audio" => keys::OPTION_ENABLE_AUDIO,
+        "camera" => keys::OPTION_ENABLE_CAMERA,
+        "tunnel" => keys::OPTION_ENABLE_TUNNEL,
+        "remote_printer" => keys::OPTION_ENABLE_REMOTE_PRINTER,
+        _ => return true,
+    };
+    permission(option) != Some(false)
 }

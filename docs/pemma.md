@@ -20,6 +20,37 @@ There is no RustDesk server, ID, password, relay or account here. A session work
 The host listens on `127.0.0.1:21118` and on nothing else that accepts remote control. It binds no
 other network address and makes no outbound connection (see *No network* below).
 
+Only a privileged process listens: LocalSystem on Windows, root elsewhere. A `--server` that an ordinary
+user started (the GUI's own "local hosting", a copy run by hand) logs that it is not listening and does
+not bind. On Windows the socket is bound with `SO_EXCLUSIVEADDRUSE`, so no other process can bind the
+port while the host holds it.
+
+The service closes and relaunches its per-session `--server` process when the console session changes,
+and the port is free for a moment in between. A standard user could bind it then and receive a token.
+Closing that gap (the service holding the listener and handing already-gated connections to the session
+process) is a redesign of how the service and `--server` share a connection and is not part of this
+slice, so **the agent must do the check below**.
+
+### The agent MUST check who is listening
+
+Before it writes the token frame, the agent that connects to `127.0.0.1:21118` verifies that the process
+serving that connection is the Pemma Support remote service running as LocalSystem:
+
+1. connect, and **do not send anything yet**;
+2. find the connection in `GetExtendedTcpTable` (`TCP_TABLE_OWNER_PID_ALL`): the row whose local endpoint
+   is `127.0.0.1:21118` and whose remote endpoint is this socket's own local endpoint, that is, the
+   server end of the connection just made (not any listener on the port, which could be another process
+   by now);
+3. open the owning PID and check that its token's account is `S-1-5-18` (LocalSystem), and that its
+   image is the Pemma Support remote service. The image path alone is not enough: a standard user can
+   run a copy of the program, and only the account separates it from the service;
+4. only then write the 36 bytes. If anything differs, close without sending the token.
+
+The token is a one-time secret: a process that is not the service must never receive it.
+
+On macOS the same check applies with the owning process's uid being 0 (but see *macOS* below: the
+listener does not run there yet).
+
 ## The token frame (what a viewer sends first)
 
 Exactly 36 bytes, written before any RustDesk message:
@@ -54,13 +85,21 @@ The directory is one function, `pemma_gate::session_dir`. Content:
 
 A connection is admitted only when all of these hold; the file is read again for every connection:
 
-- the file exists as a plain file (a link, a directory or a file over 4 KiB is refused), is valid JSON
-  with a non-empty `sessionId`, a `tokenSha256` of exactly 64 characters of `0-9a-f`, and an RFC 3339
-  `expiresAt`;
+- the file exists as a plain file (a link, a directory, a FIFO or a file over 4 KiB is refused), is
+  valid JSON with a non-empty `sessionId`, a `tokenSha256` of exactly 64 characters of `0-9a-f`, and
+  an RFC 3339 `expiresAt`;
+- **who made it**: the open file, and the folder it is in, are owned by a trusted account, or the file
+  is not believed. Windows: the owner (read with `GetSecurityInfo` on the open handle) is SYSTEM
+  (`S-1-5-18`) or Administrators (`S-1-5-32-544`), and the folder is a plain folder, not a link.
+  Unix: `uid == 0`, and neither the file nor the folder is writable by group or others. The updater
+  must therefore create the folder and the file as SYSTEM/root (the folder as the first step of
+  installing, with permissions that give standard users no write access: an inherited
+  `%ProgramData%` folder lets any user create files in it);
 - the frame's SHA-256 equals `tokenSha256` (compared in constant time);
 - the time now is before `expiresAt`;
 - `expiresAt` is at most 10 minutes after the file was **written**, taken as the file's last-modified
-  time (the file has no issued-at field). The updater must write the file fresh for each session
+  time (the file has no issued-at field), **and** at most 10 minutes after now. A last-modified time more
+  than 5 seconds in the future is refused. The updater must write the file fresh for each session
   (create or replace it; do not copy an older file with its time kept);
 - the host can delete the file. It does so as it admits the connection, before RustDesk's handshake, so
   one token opens one session. If it cannot delete, it refuses.
@@ -68,7 +107,15 @@ A connection is admitted only when all of these hold; the file is read again for
 A wrong token, an expired or too-long session, a missing or malformed file all leave the file as it is
 (the updater owns it; a wrong guess must not cancel the real session). A peer that does not deliver the
 whole frame within 5 seconds is dropped, and each connection is checked in its own task, so a silent
-peer does not hold up the next one.
+peer does not hold up the next one. At most 32 connections wait at the gate at once; a connection past
+that is closed unread.
+
+Each TCP connection needs its own token. File transfer, terminal windows and a reconnect after a drop
+open separate TCP connections (RustDesk gives each its own), so a viewer that opens them needs a
+session file, and so a token, for each one; Pemma writes a fresh `session.json` for each.
+
+The connection is plaintext on loopback, and the agent, which carries it, can read and inject into it.
+That is by design: the agent's tunnel is what protects the session once it leaves the PC.
 
 ## What an admitted session can do
 
@@ -78,9 +125,21 @@ service: screen, keyboard and mouse (including the secure desktop and UAC prompt
 service allows), clipboard, file transfer, terminal, and the controller's tools on a service (restart
 the PC, block local input, privacy mode, session recording).
 
-Off, and not switchable by the peer or by the host's options: port forwarding and tunnels, camera,
-remote printer, audio (the host's sound, and voice call), whiteboard ("show my cursor"). There is no
-plugin framework in this build.
+Off, and not switchable by the peer, by the host's options or by the connection window: port forwarding
+and tunnels, camera, remote printer, audio (the host's sound, and voice call), whiteboard ("show my
+cursor"). "Switch sides" (which would make this PC dial a peer-named address) is refused. There is no
+plugin framework in this build. A peer's avatar is shown only if it is an inline `data:image/` value; a
+URL is dropped, so the connection window never fetches one.
+
+## macOS
+
+The macOS service is a root LaunchDaemon, but the `--server` process that captures the screen runs as
+the console user in a LaunchAgent. The listener in that process is not root, so it neither binds (see
+*The listener*) nor could it delete a root-owned `session.json`. The macOS host therefore does not
+accept sessions yet. The arrangement that works on both platforms is the one described above: the root
+service owns the listener and the gate and hands each admitted connection to the session process
+(`SCM_RIGHTS` over the existing root-service socket on macOS, `WSADuplicateSocket` on Windows). That is
+a separate change.
 
 ## No network
 

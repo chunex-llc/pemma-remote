@@ -20,6 +20,10 @@ tokio = { version = "1.44", features = ["net", "io-util", "time", "rt", "sync", 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[target.'cfg(windows)'.dependencies]
+socket2 = "0.5"
+winapi = { version = "0.3", features = ["accctrl", "aclapi", "combaseapi", "knownfolders", "minwindef", "ntdef", "securitybaseapi", "shlobj", "winbase", "winerror", "winnt", "winsock2"] }
+
 [dev-dependencies]
 tempfile = "3"
 tokio = { version = "1.44", features = ["rt-multi-thread", "test-util"] }

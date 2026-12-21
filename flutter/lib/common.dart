@@ -4317,7 +4317,9 @@ Widget? buildAvatarWidget({
         imageProvider = MemoryImage(base64Decode(trimmed.substring(comma + 1)));
       } catch (_) {}
     }
-  } else if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+  } else if (!kNoOutsideNetwork &&
+      (trimmed.startsWith('http://') || trimmed.startsWith('https://'))) {
+    // Pemma Support: never fetch an image (a peer chooses the avatar of its connection).
     imageProvider = NetworkImage(trimmed);
   }
 
