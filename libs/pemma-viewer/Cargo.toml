@@ -11,6 +11,8 @@ description = "Pemma Support: the staff viewer's link, and the stream to the sal
 [features]
 # Test hooks: allows `localhost` as the server, over plain WebSocket. No shipped build enables it.
 dev = []
+# Also accepts `pipe.pemma.ai`, Pemma's development holder. No shipped build enables it.
+dev-server = []
 
 [[example]]
 name = "stub_server"

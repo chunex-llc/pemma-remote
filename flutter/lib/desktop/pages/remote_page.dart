@@ -1,3 +1,4 @@
+import 'package:flutter_hbb/pemma/pemma_logic.dart';
 import 'dart:async';
 
 import 'package:desktop_multi_window/desktop_multi_window.dart';
@@ -161,8 +162,11 @@ class _RemotePageState extends State<RemotePage>
     Get.put<FFI>(_ffi, tag: widget.id);
     _ffi.imageModel.addCallbackOnFirstImage((String peerId) {
       _ffi.canvasModel.activateLocalCursor();
-      showKBLayoutTypeChooserIfNeeded(
-          _ffi.ffiModel.pi.platform, _ffi.dialogManager);
+      // Pemma Support: the host's platform does not put a dialog in front of the staff member.
+      if (!kPemmaViewerMode) {
+        showKBLayoutTypeChooserIfNeeded(
+            _ffi.ffiModel.pi.platform, _ffi.dialogManager);
+      }
       _ffi.recordingModel
           .updateStatus(bind.sessionGetIsRecording(sessionId: _ffi.sessionId));
       // Seed shortcut action callbacks once the session is ready, so that

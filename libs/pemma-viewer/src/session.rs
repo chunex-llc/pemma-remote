@@ -24,6 +24,8 @@ enum Main {
 
 #[derive(Debug)]
 struct State {
+    /// The window was closed here.
+    closed_here: bool,
     main: Main,
     /// Set once a stream ended, or one was refused, for a reason that cannot be retried.
     final_reason: Option<EndReason>,
@@ -53,7 +55,7 @@ impl Session {
             link_key: Mutex::new(Some(link.key)),
             credential: Mutex::new(None),
             first: tokio::sync::Mutex::new(()),
-            state: Mutex::new(State { main: Main::NotOpened, final_reason: None, streams_opened: 0 }),
+            state: Mutex::new(State { closed_here: false, main: Main::NotOpened, final_reason: None, streams_opened: 0 }),
             stop,
         })
     }
@@ -81,7 +83,7 @@ impl Session {
         if let Some(reason) = self.lock().final_reason {
             return Err(reason);
         }
-        if *self.stop.borrow() {
+        if self.lock().closed_here {
             return Err(EndReason::ClosedHere);
         }
         let ws = match self.open_ws().await {
@@ -118,9 +120,15 @@ impl Session {
     /// sent once, whatever comes of it, and the credential the `101` returns is the bearer from then
     /// on. If the first stream did not get a credential there is nothing to open another with.
     async fn open_ws(&self) -> Result<stream::Ws, EndReason> {
+        // Once the credential is there, nothing waits on the first stream.
+        if let Some(credential) = self.credential() {
+            return stream::open(&self.target, &self.id, &credential, false).await.map(|(ws, _)| ws);
+        }
+        // Until then the first stream is being opened by someone, and a second connection of the
+        // core waits for it (it must not use the link's key).
         let _first = self.first.lock().await;
-        let credential = self.credential.lock().ok().and_then(|c| c.clone());
-        if let Some(credential) = credential {
+        if let Some(credential) = self.credential() {
+            drop(_first);
             return stream::open(&self.target, &self.id, &credential, false).await.map(|(ws, _)| ws);
         }
         let link_key = self.link_key.lock().ok().and_then(|mut k| k.take());
@@ -136,10 +144,28 @@ impl Session {
         Ok(ws)
     }
 
+    fn credential(&self) -> Option<Arc<ViewerKey>> {
+        self.credential.lock().ok().and_then(|c| c.clone())
+    }
+
+    /// The host (or the core, on the host's say) ended the session for a reason the viewer does not
+    /// go on from: it is over, whatever else is open.
+    pub fn end_by_host(&self, reason: EndReason) {
+        {
+            let mut state = self.lock();
+            if state.final_reason.is_none() {
+                state.final_reason = Some(reason);
+            }
+        }
+        // A final reason stops the streams; it does not only cover them with a message.
+        self.stop.send_replace(true);
+    }
+
     fn refused(&self, reason: EndReason) {
         let mut state = self.lock();
         if reason.is_final() {
             state.final_reason = Some(reason);
+            self.stop.send_replace(true);
         }
         if !matches!(state.main, Main::Running) {
             state.main = Main::Ended { reason, at: Instant::now() };
@@ -151,6 +177,8 @@ impl Session {
         // A reason that cannot be retried ends the session whichever stream said it.
         if reason.is_final() && reason != EndReason::ClosedHere {
             state.final_reason = Some(reason);
+            // The session is over: every other stream of it ends too.
+            self.stop.send_replace(true);
         }
         if was_main {
             state.main = Main::Ended { reason, at: Instant::now() };
@@ -161,12 +189,13 @@ impl Session {
     /// ended for a reason that cannot be retried, or ended and the core has not opened a new one
     /// within [`RECONNECT_GRACE`], or the window was closed here.
     pub fn end_reason(&self) -> Option<EndReason> {
-        if *self.stop.borrow() {
-            return Some(EndReason::ClosedHere);
-        }
         let state = self.lock();
+        // What ended it comes first: a final reason, then the window being closed.
         if let Some(reason) = state.final_reason {
             return Some(reason);
+        }
+        if state.closed_here {
+            return Some(EndReason::ClosedHere);
         }
         match state.main {
             Main::Ended { reason, at } if at.elapsed() >= RECONNECT_GRACE => Some(reason),
@@ -176,6 +205,7 @@ impl Session {
 
     /// Ends every stream (the window closed).
     pub fn stop(&self) {
+        self.lock().closed_here = true;
         // `send_replace`: the value is kept even when no stream is listening yet.
         self.stop.send_replace(true);
     }
@@ -359,6 +389,29 @@ mod tests {
         assert_eq!(n, 0);
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!(session.end_reason(), Some(EndReason::ProtocolError));
+    }
+
+    #[tokio::test]
+    async fn a_final_reason_stops_every_stream_not_only_the_window() {
+        let stub = spawn(Script::Echo).await;
+        let session = session_for(&stub);
+        let mut a = session.open_stream().await.unwrap();
+        let mut b = session.open_stream().await.unwrap();
+        // The salon PC asks for something the viewer does not do: the session is over.
+        session.end_by_host(EndReason::HostRefused);
+        for core in [&mut a, &mut b] {
+            let mut buf = [0u8; 1];
+            let n = tokio::time::timeout(Duration::from_secs(5), core.read(&mut buf)).await.unwrap().unwrap_or(0);
+            assert_eq!(n, 0, "a stream stayed open after the session was over");
+        }
+        assert_eq!(session.end_reason(), Some(EndReason::HostRefused));
+        assert_eq!(
+            session.end_reason().unwrap().sentence(),
+            "The salon PC refused the connection. Start Remote in again from Pemma."
+        );
+        // Nothing more is opened, and the reason is the host's, not "closed here".
+        assert_eq!(session.open_stream().await.unwrap_err(), EndReason::HostRefused);
+        assert_eq!(stub.connections.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

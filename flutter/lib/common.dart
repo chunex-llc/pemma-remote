@@ -1158,6 +1158,8 @@ Widget createDialogContent(String text) {
         ..onTap = () {
           String linkText = match.group(0) ?? '';
           linkText = linkText.replaceAll(RegExp(r'[.,;!?]+$'), '');
+          // Pemma Support: nothing a host writes opens a link in the viewer.
+          if (kPemmaViewerMode) return;
           launchUrl(Uri.parse(linkText));
         },
     ));
@@ -1245,7 +1247,7 @@ void msgBox(SessionID sessionId, String type, String title, String text,
   }
 
   jumplink() {
-    if (link.startsWith('http')) {
+    if (!kPemmaViewerMode && link.startsWith('http')) {
       launchUrl(Uri.parse(link));
     }
   }

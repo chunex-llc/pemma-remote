@@ -17,6 +17,9 @@ pub enum EndReason {
     ProtocolError,
     /// The viewer closed it (the window was closed, or the client core hung up).
     ClosedHere,
+    /// The salon PC asked for something the viewer does not do (a password, a second factor, a
+    /// message box, a re-authentication): the session is over, and the viewer shows no field.
+    HostRefused,
 }
 
 impl EndReason {
@@ -34,6 +37,9 @@ impl EndReason {
                 "Pemma sent something this viewer does not understand. Start Remote in again from Pemma."
             }
             EndReason::ClosedHere => "The session was closed.",
+            EndReason::HostRefused => {
+                "The salon PC refused the connection. Start Remote in again from Pemma."
+            }
         }
     }
 
@@ -41,7 +47,11 @@ impl EndReason {
     pub fn is_final(&self) -> bool {
         matches!(
             self,
-            EndReason::LinkInvalid | EndReason::SessionEnded | EndReason::ProtocolError | EndReason::ClosedHere
+            EndReason::LinkInvalid
+                | EndReason::SessionEnded
+                | EndReason::ProtocolError
+                | EndReason::ClosedHere
+                | EndReason::HostRefused
         )
     }
 

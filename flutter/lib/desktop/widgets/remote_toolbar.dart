@@ -3027,11 +3027,24 @@ class _PemmaClipboardMenu extends StatefulWidget {
 
 class _PemmaClipboardMenuState extends State<_PemmaClipboardMenu> {
   bool _on = false;
+  Timer? _sync;
 
   @override
   void initState() {
     super.initState();
     _on = bind.pemmaViewerClipboard(id: widget.id);
+    // The state is the session's, kept in the program: another window of the same session may have
+    // changed it, so it is read again.
+    _sync = Timer.periodic(const Duration(seconds: 1), (_) {
+      final now = bind.pemmaViewerClipboard(id: widget.id);
+      if (mounted && now != _on) setState(() => _on = now);
+    });
+  }
+
+  @override
+  void dispose() {
+    _sync?.cancel();
+    super.dispose();
   }
 
   @override

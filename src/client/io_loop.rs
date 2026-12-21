@@ -1723,12 +1723,24 @@ impl<T: InvokeUiSession> Remote<T> {
 
     async fn handle_msg_from_peer(&mut self, data: &[u8], peer: &mut Stream) -> bool {
         if let Ok(msg_in) = Message::parse_from_bytes(&data) {
-            // Pemma Support: in a viewer, what the host sends that is not the viewer's to take (the
-            // clipboard unless shared, files through the clipboard, chat) is dropped here.
+            // Pemma Support: in a viewer, the host is not trusted. Only the kinds of message the
+            // staff member's own windows need are taken, per kind of connection (an allow-list), and
+            // a message box or a request for a secret ends the session instead of showing a field.
             if crate::pemma_viewer::is_viewer_mode() {
-                let id = self.handler.lc.read().unwrap().id.clone();
-                if !crate::pemma_viewer::incoming_allowed(&id, &msg_in) {
-                    return true;
+                let (id, kind) = {
+                    let lc = self.handler.lc.read().unwrap();
+                    let kind = match lc.conn_type {
+                        ConnType::DEFAULT_CONN => crate::pemma_viewer::StreamKind::Remote,
+                        ConnType::FILE_TRANSFER => crate::pemma_viewer::StreamKind::Files,
+                        ConnType::TERMINAL => crate::pemma_viewer::StreamKind::Terminal,
+                        _ => crate::pemma_viewer::StreamKind::Other,
+                    };
+                    (lc.id.clone(), kind)
+                };
+                match crate::pemma_viewer::incoming_verdict(&id, kind, &msg_in) {
+                    crate::pemma_viewer::Verdict::Allow => {}
+                    crate::pemma_viewer::Verdict::Drop => return true,
+                    crate::pemma_viewer::Verdict::EndSession => return false,
                 }
             }
             match msg_in.union {

@@ -78,6 +78,7 @@ jobs:
         # too, and has no way to add a host.
         run: |
           cargo test --locked -p pemma-viewer --features dev
+          cargo test --locked -p pemma-viewer --features dev,dev-server
           cargo test --locked -p pemma-viewer
 
       - name: Setup vcpkg

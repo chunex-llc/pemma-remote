@@ -290,16 +290,25 @@ product name, `\\.\pipe\Pemma Support\query_cm`.
     at once, with that error, and the session continues. This is the one exception left. It is not a
     case of a user hiding the banner: a PC with no `explorer.exe` has no desktop shell. (The login screen
     is no longer an exception: see above.)
-  - **Windows.** The banner vouches for itself (the heartbeat above) only while it is where the person
-    at the PC is looking: its process checks, each second, that the input desktop is the desktop its
-    window is on (`OpenInputDesktop`), and that a visible window of its own is on the current virtual
-    desktop (`IVirtualDesktopManager::IsWindowOnCurrentVirtualDesktop`). If not, it stops beating and the
-    session ends within the heartbeat limit. The desktop of a UAC prompt, the lock screen or Ctrl+Alt+Del
-    cannot be opened by a user's process, and the banner cannot be shown there, so that does not count
-    against it. **And the host speaks to a banner only if it started it:** it holds the handle of the
-    banner process it launched, and the pipe's server must be that process (by its id); a banner it did
-    not start (left from before the host was restarted, or somebody else's) is ended and the host starts
-    its own.
+  - **Windows.** *Intended; not verified on a real PC.* The banner vouches for itself (the heartbeat
+    above) only while it is where the person at the PC is looking: each second its process checks that
+    the input desktop is not another desktop (`OpenInputDesktop`; a desktop it cannot open is the
+    secure desktop of a UAC prompt, the lock screen or Ctrl+Alt+Del, which a user's process cannot reach,
+    and counts as fine, as do the logon, screen-saver and disconnect desktops) and that a visible window
+    of its own is on the current virtual desktop (`IVirtualDesktopManager`, asked with COM made ready
+    for the call, failing open and logged once if COM or the service cannot answer). **A session ends
+    when:** the input desktop is a desktop the banner could open, is not the one its window is on, and is
+    not one of those system desktops (somebody made and switched to another desktop); or no visible
+    window of the banner's process is on the current virtual desktop (somebody moved it, or switched
+    to another virtual desktop). It is **not** ended by a UAC prompt, the lock screen or the screen
+    saver, or when COM or the virtual-desktop service gives no answer. CI cannot show any of this;
+    it compiles. **The host speaks to a banner only if it started it:** it holds the handle of the banner
+    process it launched, and the pipe's server must be that process by its id; it starts another banner
+    **only when the one it holds has exited** (two connections close together, or a slow start, connect
+    to the one that is running and never start a second). A banner it did not start (left from before
+    the host was restarted, or somebody else's) is ended, but only after the process is opened and its
+    id is confirmed to be a process running this program's image, so an id the system has given to
+    something else is never ended.
   - **macOS.** The banner is a process with no Dock icon and no menu bar (`NSApplication` activation
     policy "accessory"), the menu items Quit, Hide and Hide Others are removed from it, so ⌘Q and ⌘H do
     nothing (`flutter/macos/Runner/AppDelegate.swift`), and its windows join **every Space** and are
@@ -451,8 +460,9 @@ strictly, in `libs/pemma-viewer/src/link.rs`:
 - the scheme is `pemma-remote` (any case), the "host" is `view` (one trailing slash is tolerated), the
   query has exactly `v`, `server`, `session` and `key`, each once, no fragment, at most 512 characters.
   `v` must be `1`; a link of another version says to update the program.
-- `server` must be **exactly** `remotesupport.pemma.com` or `pipe.pemma.ai` (Pemma's development
-  holder), nothing else, always `wss` on port 443. Not "a host under a Pemma domain": a name under a
+- `server` must be **exactly** `remotesupport.pemma.com`, always `wss` on port 443. A build made with
+  the `pemma-dev-server` cargo feature (off in every shipped build) also accepts `pipe.pemma.ai`,
+  Pemma's development holder; no shipped viewer does. Not "a host under a Pemma domain": a name under a
   domain is only as good as everything that can serve one, and the viewer connects to its server at
   once. No other subdomain, the bare domains, a port, an IP address, a trailing dot or a user name is
   accepted (the host name is compared in lowercase). No option, environment variable or file adds a
@@ -493,8 +503,9 @@ passes it straight on). The session id is not secret and is the peer id the clie
 registers `pemma-remote` for the current user only, under `HKCU\Software\Classes\pemma-remote`, with
 the command `"<full path of this program>" --view "%1"`; `--unregister-viewer` removes it. It refuses
 when the program is somewhere another account could change it: on a network path, on a drive that is
-not a fixed disk, in a folder (or with a file) that anyone but the current user, SYSTEM and
-Administrators can write, or below a folder whose owner is anyone else (Windows' own installer
+not a fixed disk, in a folder (or with a file) that anyone but the current user, SYSTEM,
+Administrators and Windows' own installer can write (so the per-user places, and a folder an
+administrator made under `C:\Program Files\<name>\`, both pass), or below a folder whose owner is anyone else (Windows' own installer
 aside) or that anyone else could delete, or whose permissions or owner anyone else could change (which
 is what would let them swap the program). The browser would otherwise run whatever is there, as this
 user. The salon's PC never registers it: on Windows nothing in the salon-side install does, and the
@@ -502,7 +513,9 @@ small window never does. **On macOS the one bundle is both the salon's program a
 viewer, so the bundle declares the scheme (`CFBundleURLTypes`, the one scheme `pemma-remote`) on every
 Mac, and a salon Mac refuses it:** where the Pemma Support daemon is installed, `--view` and a link that
 opens the app say "This is a salon's computer, so it does not open Remote links." and nothing connects
-(`pemma_viewer::refusal`). A `--view` is refused (exit 5) when the process is SYSTEM, elevated, or root.
+(`pemma_viewer::refusal`). A second link that carries the id of a session that is open does not
+replace it: it is refused with "This session is already open in another window." (Once that session
+is over, the same id opens a new one.) A `--view` is refused (exit 5) when the process is SYSTEM, elevated, or root.
 In viewer mode the client core refuses any peer that is not one of the viewer's own sessions before
 anything can dial (`Client::_start`): no address, no domain, no ID.
 
@@ -588,10 +601,77 @@ viewer:
   session, not only in the window: the session requires no clipboard monitoring unless shared
   (`is_text_clipboard_required`), a clipboard message to a session that has not shared is dropped
   before it is sent (`Data::Message`), and one that arrives from the host is dropped before it is
-  applied (`handle_msg_from_peer`). What a host can do to the viewer is also cut: chat messages from
-  it are dropped, and the text of a message box it sends is shown without the link it can attach.
+  applied (`handle_msg_from_peer`).
+- **"Send clipboard keystrokes"** (in the Control menu) stays: it types the staff member's own
+  clipboard into the salon PC, on a deliberate click, which is not sharing.
+- **A terminal window obeys the same button.** The host's shell can print `ESC ] 52 ; c ; <text> BEL`
+  to ask the terminal to put text on the clipboard. RustDesk decides that from the host-reported
+  clipboard permission and a local option, asks once, and can save "allow" for every later session.
+  In the viewer it is exactly the session's "Share clipboard": allowed while on, denied while off,
+  **with no prompt, no saved option, and nothing the host reports counting**. This check is in Dart
+  (the terminal's output reaches Dart as events, and the write is done there;
+  `models/terminal_viewer_permission.dart`), reading the session's state from the program, with a test.
+- The "Share clipboard" button reads the session's state again every second, so the windows of one
+  session (the screen, the terminal) agree.
 - The login the viewer sends names no one: not the staff member's operating-system user name, not a
   RustDesk ID, no avatar or device id; "Pemma Support" is the only name it gives.
+
+### What the salon PC can make the viewer do
+
+Nothing. The host is not trusted. In viewer mode the program takes a message from the host only if
+it is on an **allow-list per kind of connection** (`pemma_viewer::incoming_verdict`), so a kind of
+message that upstream adds later is refused by default:
+
+- **the screen's stream:** the video, the cursor's shape, id and position, the delay test, the login
+  answer and the host's description of itself, which permissions are on, the monitor it switched to,
+  the encoder it supports, which monitor it follows; clipboard text, only while "Share clipboard" is
+  on;
+- **the file transfer window's stream:** answers about files (listings, blocks, digests, done, errors)
+  and the overwrite question, both for what the staff member started;
+- **the terminal window's stream:** terminal output;
+- **everything else is dropped:** audio and its format, voice calls, chat, privacy-mode and block-input
+  notices, the files clipboard, a print job or a file pushed by the host (`FileAction::Send`), a
+  screenshot, elevation and UAC notices, a switch of sides, the host's request to be controlled from
+  the staff member's side, a port-forward channel, and every kind of message not named above.
+- **a message box, from the host, of any kind, ends the session** with one fixed sentence ("The salon PC
+  refused the connection. Start Remote in again from Pemma."), and so does **any answer to the login
+  that is not success**: a wrong or missing password, a second factor, a re-entry, "terminal admin",
+  an "input password" request, any other error. The viewer **never shows a field that asks for a
+  secret, whatever the host says**: it does not show RustDesk's password or second-factor dialog, nor
+  its brief "Password Required" while it logs in, nor the "wait for the remote side to accept" box.
+  The host closing the session ends it with "The session has ended."; the text it gives is not shown.
+
+**The sweep.** Every way a message or reply from the host could make the viewer (a) show a dialog, a
+notice or a field, (b) write to the clipboard, a disk, a printer or the speakers, (c) open a link or start a
+process, (d) change a saved option, or (e) change window state beyond the session window's content,
+and what became of it:
+
+- (a) *Dialogs, notices, fields.* A message box and every login answer that is not success: the session
+  ends with the fixed sentence (above). The multi-session chooser a Windows host can ask for (its
+  `windows_sessions`): removed. The keyboard layout chooser the host's platform used to bring up:
+  removed. The elevation, UAC, privacy, block-input, camera, voice and chat notices: their messages
+  are dropped. The overwrite question in the file transfer window is the host answering a transfer the
+  staff member started, and stays. Text from the host that is shown as text (the host's name, the names of
+  its monitors, files, the terminal's output) is not a dialog; the name in the title is cleaned.
+- (b) *Clipboard:* text only with "Share clipboard" on, enforced in the program and for the terminal's
+  OSC 52 in Dart (above); files never. *Disk:* only the file transfer window's own jobs, which the host
+  can answer but not start (a response for a job the staff member did not start finds no job and is
+  ignored; `FileAction::Send` is dropped; a screenshot answer is dropped). No peer record is written, and
+  nothing the host says is saved as an option (the terminal's "persistent sessions" list no longer
+  opens tabs). *Printer and audio:* the print job and every audio message (frames and the format that sets
+  playback up) are dropped, so nothing is printed and no audio output is set up.
+- (c) *Links and processes:* nothing the host writes is linkified or opened (a message box's link was
+  already limited to a short list of Pemma-chosen addresses; no box reaches the screen now, and the
+  tap handlers refuse in the viewer anyway). The host starts no process on the staff member's
+  computer: the messages that made RustDesk start one (switch sides, and a link from the operating
+  system) are dropped or not handled by the viewer.
+- (d) *Saved options:* the viewer writes no peer file, and the options the core sets from what the host
+  says (the terminal service id, trusted-device tokens, the peer's description) stay in memory.
+- (e) *Window state:* the host cannot make the window full screen, move it, keep it on top or take the
+  keyboard: those are the staff member's toolbar actions. It can resize the remote screen's content
+  (a change of monitor or resolution), as any remote screen does, and the window's title (cleaned,
+  60 characters at most). It cannot open another window (the terminal tab restore is removed; file
+  transfer and terminal windows open only from the toolbar).
 
 ### Reading the contract
 
@@ -605,21 +685,30 @@ subprotocol are sent on every stream, and a server that does not echo the subpro
 
 The viewer is built on these; the server is built to them.
 
-- Serve only the pinned hosts (`remotesupport.pemma.com`, `pipe.pemma.ai`), with a certificate from a
-  public certificate authority, and **never redirect** an upgrade.
+- Serve only the pinned host (`remotesupport.pemma.com`; `pipe.pemma.ai` for development builds), with
+  a certificate from a public certificate authority, and **never redirect** an upgrade.
 - Echo `Sec-WebSocket-Protocol: pemma-remote.v1`. Send and accept **binary messages only**, in frames of
   at most 16 MiB, with backpressure (the viewer reads and writes each direction on its own, and a slow
   side slows only itself).
 - **Link keys** are 256 bits from a secure random source, bound to the staff account and the session,
-  compared in constant time, valid **at most 60 seconds** before the first stream and **for one stream**
-  (the first stream's `101` consumes it). The `Pemma-Remote-Credential` it returns is 256 random bits,
-  valid for the session, **revoked at its end**.
+  compared in constant time, **consumed atomically** (two streams racing with the same key: one wins,
+  the other is refused), valid for **one stream**, and valid before it for **about 120 seconds**, not
+  60: the first run of the single file unpacks about 70 MB, and on a PC with antivirus that can take
+  tens of seconds before the window opens, and the browser asks the staff member whether to open the
+  application, which takes as long as they take. Shorter than that and a slow first run gets "This
+  link is no longer valid". (The window is the server's to set; 120 seconds is the recommendation.) The `Pemma-Remote-Credential` it returns is 256 random bits,
+  valid for the session, **tied to the session id in the path** (it opens no other session's streams),
+  **revoked at its end**.
 - A low limit on concurrent streams for a session (close `4429`), and rate limits on upgrades and on
   failed bearers.
 - **Never log** the `Authorization` header, the link key or the credential, and never put them in a URL
   (the key is in the link the browser opens, which is why it is single-use).
 - **Never give the viewer a token.** For each stream the server writes a fresh `session.json` on the
-  salon PC and sends the `PMT1` frame to **that session's salon PC only**.
+  salon PC and sends the `PMT1` frame to **that session's salon PC only**. The host reads one
+  `session.json` and deletes it as it admits a connection, so there is **one pending token per salon PC
+  at a time**: streams that open back to back or overlapping (the core opens the file transfer and the
+  terminal at once, and reconnects) are **queued**, each token handed over and consumed before the next
+  is written, never two written over each other.
 - **Never record or log the contents of a stream.**
 - Keep an **audit record** of which staff account opened which session, and of every stream of it.
 - **One honest sentence: the session inside the stream is not end-to-end encrypted** (the host's

@@ -8,12 +8,13 @@
 
 use std::fmt;
 
-/// The servers a viewer will connect to, exactly: Pemma's, and the one Pemma's development holder
-/// uses. Nothing else, and not "any host under a Pemma domain": a name under a domain is only as
-/// good as everything that can serve one, and a viewer connects to its server at once.
-pub const SERVERS: [&str; 2] = ["remotesupport.pemma.com", "pipe.pemma.ai"];
-/// The main one.
-pub const SERVER: &str = SERVERS[0];
+/// The server a shipped viewer connects to, exactly. Not "any host under a Pemma domain": a name under
+/// a domain is only as good as everything that can serve one, and a viewer connects to its server at
+/// once.
+pub const SERVER: &str = "remotesupport.pemma.com";
+/// Pemma's development holder. Accepted only by a build made with the `dev-server` feature, which
+/// no shipped build has.
+pub const DEV_SERVER: &str = "pipe.pemma.ai";
 
 const MAX_LINK_LEN: usize = 512;
 const SESSION_PREFIX: &str = "rs_";
@@ -184,9 +185,10 @@ fn parse_key(text: &str) -> Result<ViewerKey, LinkError> {
     Ok(ViewerKey(bytes.to_vec()))
 }
 
-/// Whether `host` is one of [`SERVERS`], exactly (compared in lowercase, which the caller does).
+/// Whether `host` is the server (or, in a `dev-server` build, the development holder), exactly
+/// (compared in lowercase, which the caller does).
 pub fn host_is_pemmas(host: &str) -> bool {
-    SERVERS.contains(&host)
+    host == SERVER || (cfg!(feature = "dev-server") && host == DEV_SERVER)
 }
 
 fn parse_server(text: &str) -> Result<Target, LinkError> {
@@ -278,9 +280,13 @@ mod tests {
     }
 
     #[test]
-    fn the_server_is_pinned_to_an_exact_list() {
-        for ok in ["remotesupport.pemma.com", "REMOTESUPPORT.PEMMA.COM", "pipe.pemma.ai", "Pipe.Pemma.AI"] {
+    fn the_server_is_pinned_exactly() {
+        for ok in ["remotesupport.pemma.com", "REMOTESUPPORT.PEMMA.COM"] {
             assert!(parse_link(&link(ok, "rs_a", KEY)).is_ok(), "{}", ok);
+        }
+        // The development holder is accepted by a build made for it, and by no other.
+        for dev in ["pipe.pemma.ai", "Pipe.Pemma.AI"] {
+            assert_eq!(parse_link(&link(dev, "rs_a", KEY)).is_ok(), cfg!(feature = "dev-server"), "{}", dev);
         }
         for bad in [
             // Other names under Pemma's domains: a subdomain someone else can serve is not Pemma.
@@ -288,10 +294,13 @@ mod tests {
             "a.pemma.com",
             "x.y.pemma.ai",
             "pipe.pemma.com",
+            "pipe.pemma.ai.",
+            "pipe.pemma.ai:443",
             "remotesupport.pemma.ai",
             "www.pemma.com",
             "evil.remotesupport.pemma.com",
             "evil.pipe.pemma.ai",
+            "pipe2.pemma.ai",
             // The bare domains.
             "pemma.com",
             "pemma.ai",

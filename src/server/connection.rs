@@ -6741,10 +6741,19 @@ async fn connect_banner() -> ResultType<ipc::ClientConnection> {
             let _ = error;
         }
     }
+    // Pemma Support: a banner this host started and that has not exited is the one to connect to; a
+    // second one is never started beside it (two connections close together, or a slow start).
+    #[cfg(windows)]
+    let already_running = crate::pemma::banner_running();
+    #[cfg(not(windows))]
+    let already_running = false;
     if stream.is_none() {
         let args = vec!["--cm"];
         let run_done;
-        if crate::platform::is_root() {
+        if already_running {
+            // Nothing is started: the one that is running is connected to, below.
+            run_done = true;
+        } else if crate::platform::is_root() {
             let mut res = Ok(None);
             for _ in 0..10 {
                 #[cfg(not(any(target_os = "linux")))]

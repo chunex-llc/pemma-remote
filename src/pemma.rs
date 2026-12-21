@@ -108,7 +108,14 @@ pub fn banner_is_in_view() -> bool {
             let mine = desktop_name(GetThreadDesktop(GetCurrentThreadId()) as _);
             let theirs = desktop_name(input as _);
             CloseDesktop(input);
-            if mine.is_none() || mine != theirs {
+            // Hidden only if the input desktop is one we could open, is not ours, and is not one
+            // the system itself shows (the logon and lock desktop, the screen saver's).
+            let system_desktop = theirs.as_deref().map_or(false, |name| {
+                ["winlogon", "screen-saver", "disconnect"]
+                    .iter()
+                    .any(|system| name.eq_ignore_ascii_case(system))
+            });
+            if mine.is_none() || (mine != theirs && !system_desktop) {
                 return false;
             }
         }
@@ -122,18 +129,39 @@ pub fn banner_is_in_view() -> bool {
             System::Com::{CoCreateInstance, CLSCTX_ALL},
             UI::Shell::{IVirtualDesktopManager, VirtualDesktopManager},
         };
-        let manager: Result<IVirtualDesktopManager, _> = CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_ALL);
-        match manager {
-            // Without the service (an older Windows) there is nothing to ask: the desktop test above
-            // is all there is.
-            Err(_) => true,
+        // COM is made ready for this call (the window's thread may or may not have it), and left as
+        // it was found. The first thing that goes wrong is logged once.
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+        let initialised = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let manager: windows::core::Result<IVirtualDesktopManager> =
+            CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_ALL);
+        let result = match manager {
+            // Fails open: with no answer to ask for (an older Windows, or COM refusing), the desktop
+            // test above is all there is.
+            Err(error) => {
+                static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    log::warn!("Pemma Support: cannot ask for the virtual desktop: {}", error);
+                }
+                true
+            }
             Ok(manager) => windows.iter().any(|w| {
-                manager
-                    .IsWindowOnCurrentVirtualDesktop(HWND(*w as *mut _))
-                    .map(|on| on.as_bool())
-                    .unwrap_or(true)
+                match manager.IsWindowOnCurrentVirtualDesktop(HWND(*w as *mut _)) {
+                    Ok(on) => on.as_bool(),
+                    Err(error) => {
+                        static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                        if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                            log::warn!("Pemma Support: the virtual desktop answered with an error: {}", error);
+                        }
+                        true
+                    }
+                }
             }),
+        };
+        if initialised {
+            CoUninitialize();
         }
+        result
     }
 }
 
@@ -166,18 +194,47 @@ pub fn banner_pid() -> Option<u32> {
 /// What the host's error says when the process serving the banner's pipe is one it did not start.
 pub const STRAY_BANNER: &str = "stray banner: ";
 
+/// Whether the banner this host started is still running (Windows): its process has not exited. The
+/// host starts another only when it is not.
+#[cfg(windows)]
+pub fn banner_running() -> bool {
+    use winapi::um::{synchapi::WaitForSingleObject, winbase::WAIT_TIMEOUT};
+    BANNER_PROCESS
+        .lock()
+        .ok()
+        .and_then(|slot| *slot)
+        .map_or(false, |(_, handle)| unsafe { WaitForSingleObject(handle as _, 0) } == WAIT_TIMEOUT)
+}
+
 /// Ends a banner process the host did not start (one left from before the host was restarted, or
 /// one somebody else made), so the host can start its own.
 #[cfg(windows)]
 pub fn end_stray_banner(pid: u32) {
-    use winapi::um::{handleapi::CloseHandle, processthreadsapi::{OpenProcess, TerminateProcess}};
+    use winapi::um::{
+        handleapi::CloseHandle,
+        processthreadsapi::{GetProcessId, OpenProcess, TerminateProcess},
+        winbase::QueryFullProcessImageNameW,
+    };
     const PROCESS_TERMINATE: u32 = 0x0001;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     unsafe {
-        let process = OpenProcess(PROCESS_TERMINATE, 0, pid);
-        if !process.is_null() {
-            TerminateProcess(process, 1);
-            CloseHandle(process);
+        // The handle first; then, holding it, what it is: a process with this id that runs this
+        // program's own image. An id the system has since given to another program is left alone.
+        let process = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return;
         }
+        let mut buffer = [0u16; 1024];
+        let mut length = buffer.len() as u32;
+        let is_ours = GetProcessId(process) == pid
+            && QueryFullProcessImageNameW(process, 0, buffer.as_mut_ptr(), &mut length) != 0
+            && std::env::current_exe().ok().map_or(false, |own| {
+                String::from_utf16_lossy(&buffer[..length as usize]).eq_ignore_ascii_case(&own.to_string_lossy())
+            });
+        if is_ours && banner_pid() != Some(pid) {
+            TerminateProcess(process, 1);
+        }
+        CloseHandle(process);
     }
 }
 

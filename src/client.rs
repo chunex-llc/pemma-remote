@@ -4551,6 +4551,14 @@ pub fn handle_login_error(
     err: &str,
     interface: &impl Interface,
 ) -> bool {
+    // Pemma Support: a viewer has no password, no second factor and no re-entry. Whatever the salon
+    // PC answers the login with, the session is over, with one fixed sentence and no field.
+    if crate::pemma_viewer::is_viewer_mode() {
+        let id = lc.read().unwrap().id.clone();
+        crate::pemma_viewer::host_refused(&id);
+        let _ = (err, interface);
+        return false;
+    }
     if err == LOGIN_MSG_PASSWORD_EMPTY {
         lc.write().unwrap().password = Default::default();
         interface.msgbox("input-password", "Password Required", "", "");
@@ -4781,7 +4789,9 @@ pub async fn handle_hash(
 
     let request_approval = lc.read().unwrap().skips_saved_password();
 
-    let is_terminal_admin = lc.read().unwrap().is_terminal_admin;
+    // Pemma Support: a viewer shows no field or prompt of any kind before or during the login.
+    let viewer = crate::pemma_viewer::is_viewer_mode();
+    let is_terminal_admin = lc.read().unwrap().is_terminal_admin && !viewer;
     let is_terminal = lc.read().unwrap().conn_type.eq(&ConnType::TERMINAL);
     if is_terminal && is_terminal_admin {
         if request_approval {
@@ -4797,7 +4807,7 @@ pub async fn handle_hash(
 
     let password = if password.is_empty() {
         // login without password, the remote side can click accept
-        if !request_approval {
+        if !request_approval && !viewer {
             interface.msgbox("input-password", "Password Required", "", "");
         }
         Vec::new()
@@ -4808,7 +4818,7 @@ pub async fn handle_hash(
         hasher.finalize()[..].into()
     };
 
-    if request_approval {
+    if request_approval && !viewer {
         interface.msgbox(
             "wait-remote-accept-nook",
             "Prompt",

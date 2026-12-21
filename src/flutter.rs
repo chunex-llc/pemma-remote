@@ -965,6 +965,10 @@ impl InvokeUiSession for FlutterHandler {
     }
 
     fn set_multiple_windows_session(&self, sessions: Vec<WindowsSession>) {
+        // Pemma Support: a host does not get to put a choice in front of the staff member.
+        if crate::pemma_viewer::is_viewer_mode() {
+            return;
+        }
         let mut msg_vec = Vec::new();
         let mut sessions = sessions;
         for d in sessions.drain(..) {

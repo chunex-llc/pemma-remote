@@ -1,6 +1,10 @@
 import 'dart:math' show Rectangle;
 
 import 'package:flutter_test/flutter_test.dart';
+import 'dart:convert' show base64;
+
+import 'package:flutter_hbb/models/rustdesk_terminal.dart';
+import 'package:flutter_hbb/models/terminal_viewer_permission.dart';
 import 'package:flutter_hbb/pemma/pemma_logic.dart';
 
 void main() {
@@ -100,5 +104,28 @@ void main() {
     for (final text in [kPemmaViewerOpening, kPemmaViewerClose, kPemmaViewerPlaceholderName]) {
       expect(text.toLowerCase(), isNot(contains('rustdesk')));
     }
+  });
+
+  test('a host\'s shell writes the staff clipboard only while "Share clipboard" is on, with no prompt and nothing saved', () async {
+    for (final shared in [false, true]) {
+      final written = <String>[];
+      final blocked = <String>[];
+      final terminal = RustDeskTerminal(
+        maxLines: 100,
+        clipboardWritePermission: () => pemmaViewerTerminalClipboardPermission(shared),
+        onClipboardWrite: (text) async {
+          written.add(text);
+          return true;
+        },
+        onClipboardWriteBlocked: blocked.add,
+      );
+      terminal.write('\x1b]52;c;${base64.encode('copied by the host'.codeUnits)}\x07');
+      await Future<void>.delayed(Duration.zero);
+      expect(written, shared ? ['copied by the host'] : isEmpty, reason: 'shared: $shared');
+      // Never a request for consent (which would offer to save "allow" for every later session).
+      expect(blocked, isEmpty, reason: 'shared: $shared');
+    }
+    expect(pemmaViewerTerminalClipboardPermission(false), TerminalClipboardWritePermission.denied);
+    expect(pemmaViewerTerminalClipboardPermission(true), TerminalClipboardWritePermission.allowed);
   });
 }

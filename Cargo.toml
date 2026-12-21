@@ -53,6 +53,8 @@ pemma-dev-service = []
 # Test builds of the staff viewer: allows `localhost` as the server over plain WebSocket. Off in every
 # shipped build.
 pemma-dev-viewer = ["pemma-viewer/dev"]
+# A build that also connects to Pemma's development holder (`pipe.pemma.ai`). Off in every shipped build.
+pemma-dev-server = ["pemma-viewer/dev-server"]
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 

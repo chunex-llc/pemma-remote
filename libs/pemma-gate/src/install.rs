@@ -214,6 +214,24 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_under_program_files_is_a_place_to_register_the_viewer_from() {
+        // Made as an elevated administrator would (an installer's folder); skipped where this
+        // process cannot write there.
+        let base = std::path::PathBuf::from(std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into()));
+        let folder = base.join(format!("pemma-viewer-test-{}", std::process::id()));
+        if std::fs::create_dir(&folder).is_err() {
+            return;
+        }
+        let program = folder.join("pemma-support-remote.exe");
+        let written = std::fs::write(&program, b"x");
+        let result = written.map(|_| check_viewer_program(&program));
+        std::fs::remove_dir_all(&folder).ok();
+        if let Ok(result) = result {
+            assert!(result.is_ok(), "{:?}", result);
+        }
+    }
+
+    #[test]
     fn a_network_path_or_a_removable_drive_is_not_a_place_to_register_the_viewer_from() {
         let unc = std::path::Path::new(r"\\server\share\pemma-support-remote.exe");
         let refused = check_viewer_program(unc);

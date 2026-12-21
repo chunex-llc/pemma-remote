@@ -98,7 +98,10 @@ void listenForPemmaViewerLinks() {
       final sentence = opened.error.isEmpty
           ? 'This is not a Pemma Remote link. Start Remote in again from Pemma.'
           : opened.error;
-      await _showSmallWindow(PemmaViewerMessageView(message: sentence, onClose: () => exit(0)));
+      // While a viewer is open its other windows must stay: Close only puts this message away.
+      await _showSmallWindow(PemmaViewerMessageView(
+          message: sentence,
+          onClose: () => _watching ? windowManager.hide() : exit(0)));
       return;
     }
     kPemmaViewerMode = true;

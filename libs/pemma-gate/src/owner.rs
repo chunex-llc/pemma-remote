@@ -406,7 +406,9 @@ pub(crate) mod win {
             Kind::File => FILE_WRITE,
             Kind::Folder => FOLDER_WRITE,
         };
-        dacl_is_safe_masked(dacl, dangerous, user, false)
+        // Where the user's own account may write too (a staff member's program), Windows' own
+        // installer may as well: it is how a folder under Program Files is made.
+        dacl_is_safe_masked(dacl, dangerous, user, user.is_some())
     }
 
     /// Whether `sid` is TrustedInstaller, which owns and can change Windows' own folders.
@@ -661,7 +663,11 @@ pub(crate) mod win {
             return Err(Why::CannotRead);
         }
         let result = (|| {
-            if owner.is_null() || !(is_trusted_sid(owner) || unsafe { EqualSid(user_sid, owner) } != 0) {
+            if owner.is_null()
+                || !(is_trusted_sid(owner)
+                    || is_windows_installer(owner)
+                    || unsafe { EqualSid(user_sid, owner) } != 0)
+            {
                 return Err(Why::Owner);
             }
             dacl_is_safe_for(dacl, kind, Some(user_sid))
