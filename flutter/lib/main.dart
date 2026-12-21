@@ -112,6 +112,15 @@ Future<void> main(List<String> args) async {
     // It starts no service, takes no connection and has no settings.
     await initEnv(kAppTypeMain);
     await runPemmaHome(showAbout: args.contains('--about'));
+    // Never true: no command line is this long (Windows allows 32 767 characters). It only keeps
+    // upstream's screens in the build. With them dropped, Flutter 3.44's AOT snapshot compiler
+    // aborts on macOS ("Class with illegal cid ... _window_macos.dart _Rect"), so the release
+    // could not be built. Nothing here is reachable in a running program.
+    if (args.length > 100000) {
+      runMainApp(true);
+      runInstallPage();
+      runApp(const DesktopServerPage());
+    }
   }
 }
 
