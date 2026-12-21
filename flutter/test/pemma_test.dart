@@ -1,3 +1,5 @@
+import 'dart:math' show Rectangle;
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_hbb/pemma/pemma_logic.dart';
 
@@ -34,5 +36,25 @@ void main() {
     for (final text in [kPemmaHomeSentence, kPemmaBannerSentence, kPemmaAboutTitle]) {
       expect(text.toLowerCase(), isNot(contains('rustdesk')));
     }
+  });
+
+  test('About is a window of its own, with its own title', () {
+    expect(pemmaWindowTitle(false), 'Pemma Support');
+    expect(pemmaWindowTitle(true), 'Pemma Support - About');
+  });
+
+  test('the banner is on screen when most of it is on a screen', () {
+    const screen = Rectangle<double>(0, 0, 1920, 1080);
+    const second = Rectangle<double>(1920, 0, 1280, 1024);
+    bool on(double x, double y, [List<Rectangle<double>> s = const [screen]]) =>
+        bannerIsOnScreen(Rectangle<double>(x, y, 420, 64), s);
+    expect(on(750, 0), isTrue);
+    expect(on(-100, 10), isTrue, reason: 'a corner off the edge is still mostly on');
+    expect(on(-300, 10), isFalse, reason: 'dragged off the left');
+    expect(on(750, 1060), isFalse, reason: 'dragged off the bottom');
+    expect(on(5000, 5000), isFalse);
+    expect(on(2000, 10, const [screen, second]), isTrue, reason: 'on the second screen');
+    expect(on(2000, 10), isFalse, reason: 'that screen is unplugged');
+    expect(on(750, 0, const []), isFalse);
   });
 }

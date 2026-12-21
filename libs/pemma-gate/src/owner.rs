@@ -490,6 +490,45 @@ pub(crate) mod win {
         }
     }
 
+    /// The system folder, from `GetSystemDirectoryW`.
+    pub(crate) fn system_directory() -> Option<std::path::PathBuf> {
+        use std::os::windows::ffi::OsStringExt;
+        let mut buffer = [0u16; 260];
+        let len = unsafe {
+            winapi::um::sysinfoapi::GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32)
+        } as usize;
+        if len == 0 || len >= buffer.len() {
+            return None;
+        }
+        Some(std::path::PathBuf::from(std::ffi::OsString::from_wide(&buffer[..len])))
+    }
+
+    /// Whether this process's token is elevated (an administrator's full token, or SYSTEM).
+    pub(crate) fn current_process_is_elevated() -> bool {
+        use winapi::um::handleapi::CloseHandle;
+        use winapi::um::processthreadsapi::{GetCurrentProcess, OpenProcessToken};
+        use winapi::um::securitybaseapi::GetTokenInformation;
+        const TOKEN_QUERY: DWORD = 0x0008;
+        const TOKEN_ELEVATION_CLASS: u32 = 20;
+        unsafe {
+            let mut token = null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+                return false;
+            }
+            let mut elevation: DWORD = 0;
+            let mut len: DWORD = 0;
+            let ok = GetTokenInformation(
+                token,
+                TOKEN_ELEVATION_CLASS as _,
+                &mut elevation as *mut DWORD as _,
+                size_of::<DWORD>() as DWORD,
+                &mut len,
+            ) != 0;
+            CloseHandle(token);
+            ok && elevation != 0
+        }
+    }
+
     /// Creates the folder `path` with a protected DACL: SYSTEM and Administrators full control,
     /// everyone else read and execute, nothing inherited from above, inheritable by what is made
     /// inside. Owned by Administrators where the caller may assign that (SYSTEM and elevated

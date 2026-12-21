@@ -28,6 +28,22 @@ pub fn brand() {
 /// and never starts quick support.
 pub const GUI_STARTS_SERVER: bool = false;
 
+/// Nothing in this program elevates itself, runs itself as SYSTEM or another account, or starts a
+/// server by its own choice. The only privileged process is the installed service, which the
+/// service manager (Windows) or launchd (macOS) starts from the protected folder, and what it
+/// starts in turn. Every place upstream would elevate (a UAC prompt, a run-as-SYSTEM relaunch, the
+/// portable service of "quick support", an installer or updater handoff, `osascript` with
+/// administrator privileges) asks here first, and is refused.
+pub const SELF_ELEVATION_ALLOWED: bool = false;
+
+/// The error for a place that would elevate, in the shape those places return.
+pub fn refuse_elevation<T>(what: &str) -> hbb_common::ResultType<T> {
+    log::error!("Pemma Support: refusing to elevate ({})", what);
+    hbb_common::bail!("Pemma Support never elevates itself ({})", what)
+}
+
+pub use pemma_gate::commands::{arguments_allowed, shows_a_window};
+
 /// Whether a privileged process (the service, the per-session host) may run from where this
 /// program is. On Windows the program runs from a folder it unpacked into, and that folder must be
 /// one only SYSTEM and Administrators can change; anything else is refused. Elsewhere there is no
@@ -352,6 +368,17 @@ pub fn permission(option: &str) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_arguments_is_the_small_window_whoever_runs_it() {
+        // Quick support came from the file's name (`-qs-`), an option (`pre-elevate-service`) or an
+        // elevated run with no arguments. None of them is a command line, and the code that read
+        // them is gone.
+        assert!(arguments_allowed(&[]));
+        assert!(shows_a_window(&[]));
+        assert!(!SELF_ELEVATION_ALLOWED);
+        assert!(refuse_elevation::<()>("test").is_err());
+    }
 
     #[test]
     fn features_outside_the_scope_are_off_and_the_scope_is_on() {

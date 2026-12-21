@@ -50,11 +50,53 @@ pub fn make_owned_by_administrators(path: &Path) -> std::io::Result<()> {
     owner::win::set_owner_administrators(path)
 }
 
+/// `name` in the system folder (`C:\Windows\System32`), asked of the operating system, never of
+/// the environment (a user's own `SystemRoot` or `PATH` would otherwise choose the program).
+#[cfg(windows)]
+pub fn system32(name: &str) -> PathBuf {
+    owner::win::system_directory()
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32"))
+        .join(name)
+}
+
 /// Whether this process runs as LocalSystem (the service, or something it started).
 #[cfg(windows)]
 pub fn running_as_system() -> bool {
     owner::win::current_process_is_system()
 }
+
+/// Whether this process is elevated: an administrator's full token, or SYSTEM. The installer's
+/// commands refuse to start otherwise, before they touch the disk.
+#[cfg(windows)]
+pub fn running_elevated() -> bool {
+    owner::win::current_process_is_elevated()
+}
+
+/// Whether one folder (not the one above it) is a plain folder SYSTEM or Administrators own that
+/// no other account can change.
+pub fn folder_is_protected(dir: &Path) -> bool {
+    owner::check_folder(dir, Trust::System).is_ok()
+}
+
+/// Moves a folder this program cannot trust out of the way, to a name beside it that nothing runs
+/// from, and returns that name. The folder is then made again, protected, where it was: it is
+/// never adopted and never left to block an install for ever.
+pub fn move_aside(dir: &Path) -> std::io::Result<PathBuf> {
+    let name = dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let aside = dir.with_file_name(format!("{}{}{}-{}", name, ASIDE_MARK, stamp, std::process::id()));
+    std::fs::rename(dir, &aside)?;
+    Ok(aside)
+}
+
+/// What [`move_aside`] puts between a folder's name and the time: the leftovers are found by it.
+pub const ASIDE_MARK: &str = ".refused-";
 
 /// What a folder must be to run privileged code from: a plain folder owned by SYSTEM or
 /// Administrators that no other account can change. Checks `dir` and the folder it is in.
@@ -119,6 +161,22 @@ pub fn create_protected_dir(path: &Path) -> std::io::Result<()> {
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_untrusted_folder_is_moved_aside_and_made_again() {
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().join("PemmaSupportRemote");
+        // What a user could pre-create: an ordinary folder, owned by them.
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("planted.dll"), b"x").unwrap();
+        assert!(!folder_is_protected(&root));
+        let aside = move_aside(&root).unwrap();
+        assert!(aside.join("planted.dll").exists());
+        assert!(aside.to_string_lossy().contains(ASIDE_MARK));
+        assert!(!root.exists());
+        create_protected_dir(&root).unwrap();
+        assert!(folder_is_protected(&root));
+    }
 
     #[test]
     fn a_protected_folder_made_by_us_passes_our_own_check() {

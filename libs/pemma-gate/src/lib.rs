@@ -9,6 +9,7 @@
 mod gate;
 mod owner;
 mod registry;
+pub mod commands;
 pub mod install;
 #[cfg(unix)]
 mod link_unix;

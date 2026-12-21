@@ -1,5 +1,7 @@
 // Pemma Support: the words and the small pure logic of the salon-facing windows.
-// No imports on purpose, so `flutter test test/pemma_test.dart` runs it without the Rust bridge.
+// No imports of the app on purpose, so `flutter test test/pemma_test.dart` runs it without the Rust bridge.
+
+import 'dart:math' show Rectangle;
 
 const String kPemmaProductName = 'Pemma Support';
 const String kPemmaHomeSentence =
@@ -42,4 +44,23 @@ class BannerState {
     _since ??= now;
     return now.difference(_since!);
   }
+}
+
+/// The title of a window. About is a window of its own, so the program's start-up (which looks a
+/// window up by its title) can bring an open About to the front instead of opening a second one.
+String pemmaWindowTitle(bool about) =>
+    about ? '$kPemmaProductName - About' : kPemmaProductName;
+
+/// Whether most of the banner is on some screen. If not (it was dragged away, or a monitor was
+/// unplugged) it is put back at the top of the screen.
+bool bannerIsOnScreen(Rectangle<double> banner, List<Rectangle<double>> screens) {
+  final area = banner.width * banner.height;
+  if (area <= 0) return false;
+  for (final screen in screens) {
+    final overlap = banner.intersection(screen);
+    if (overlap != null && overlap.width * overlap.height >= area / 2) {
+      return true;
+    }
+  }
+  return false;
 }

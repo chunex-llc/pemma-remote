@@ -19,6 +19,31 @@ class AppDelegate: FlutterAppDelegate {
     
     override func applicationDidFinishLaunching(_ aNotification: Notification) {
         launched = true;
+        if CommandLine.arguments.contains("--cm") {
+            // Pemma Support: this process is the banner shown while a session is open. It has no
+            // Dock icon or menu bar, and no Quit, Hide or Hide Others item to reach (Cmd-Q and
+            // Cmd-H do nothing). Ending the process some other way still ends the session: the
+            // host closes it when the banner's end of the connection goes away.
+            NSApp.setActivationPolicy(.accessory)
+            removeQuitAndHideItems()
+        }
         NSApplication.shared.activate(ignoringOtherApps: true);
+    }
+
+    private func removeQuitAndHideItems() {
+        guard let menus = NSApp.mainMenu?.items else { return }
+        let refused: [Selector] = [
+            #selector(NSApplication.terminate(_:)),
+            #selector(NSApplication.hide(_:)),
+            #selector(NSApplication.hideOtherApplications(_:)),
+        ]
+        for menu in menus {
+            guard let submenu = menu.submenu else { continue }
+            for item in submenu.items.reversed() {
+                if let action = item.action, refused.contains(action) {
+                    submenu.removeItem(item)
+                }
+            }
+        }
     }
 }

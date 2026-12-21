@@ -120,7 +120,14 @@ fn make_tray() -> hbb_common::ResultType<()> {
     };
 
     // The About screen is the same small window, opened on its About page.
+    // It is a window of its own, so it opens whether or not the small window is open. On Windows
+    // the program's start-up brings an About window that is already open to the front; on macOS a
+    // second About is not started while one is open.
     let about_func = move || {
+        #[cfg(target_os = "macos")]
+        if crate::check_process("--about", true) {
+            return;
+        }
         crate::run_me(vec!["--about"]).ok();
     };
 
