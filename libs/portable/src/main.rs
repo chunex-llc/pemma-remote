@@ -303,7 +303,8 @@ fn main() -> Result<(), String> {
             pemma::out(
                 "Pemma Support: this needs an elevated (Administrator) prompt, and nothing was changed",
             );
-            std::process::exit(1);
+            // ERROR_ACCESS_DENIED: an installer can tell "not elevated" from a failure (1).
+            std::process::exit(5);
         }
         if !service_command && !pemma_gate::commands::arguments_allowed(&args) {
             pemma::out(&format!("Pemma Support: unknown command {:?}", args.first()));

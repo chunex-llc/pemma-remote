@@ -338,7 +338,8 @@ release and checks a signature on each, so there are no loose DLLs or asset fold
 | Version | `pemma-support-remote.exe --version` |
 
 Both commands **refuse, before touching the disk, unless the process is elevated** (an administrator's
-full token, or SYSTEM): they print that they need an elevated prompt and exit 1.
+full token, or SYSTEM): they print that they need an elevated prompt and exit with **5** (access
+denied), so an installer can tell that from a failure (1).
 
 `--install-service` unpacks into `%ProgramData%\PemmaSupportRemote\<version>-<build>\` (see above for
 a folder that is there already), then creates the service **`Pemma Support`** (display name "Pemma
@@ -349,7 +350,7 @@ stopped, pointed at the new folder and started; the folders of other builds are 
 `--uninstall-service` stops the service, deletes it, **ends every process still running a program from
 the unpack folder** (the tray, the banner, the host of a session), and deletes
 `%ProgramData%\PemmaSupportRemote` (and any folder moved aside), so it also works right after a session.
-Both exit 1 with a message on failure. (An installer that runs these as one step among its own is the
+Both exit 1 with a message on failure (5 if not elevated). (An installer that runs these as one step among its own is the
 next slice; this one writes none.)
 
 Where files end up: the unpacked application in `%ProgramData%\PemmaSupportRemote\<version>-<build>\`;

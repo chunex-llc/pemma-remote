@@ -489,8 +489,8 @@ jobs:
             if (-not (Test-Path $out)) { Write-Host "NOT TESTED: this runner cannot drop its elevation for $cmd"; continue }
             $text = Get-Content $out -Raw
             Write-Host "$cmd without elevation: $text"
-            if ($text -notmatch 'exit=1') { throw "$cmd did not refuse without elevation: $text" }
-            if ($text -notmatch 'elevated') { throw "$cmd refused for another reason: $text" }
+            # Exit code 5 (access denied) is "not elevated", before anything else is done.
+            if ($text -notmatch 'exit=5') { throw "$cmd did not refuse with 5 without elevation: $text" }
             if (Test-Path "$env:ProgramData\PemmaSupportRemote") { throw "$cmd touched the disk without elevation" }
             if (Get-Service -Name "Pemma Support" -ErrorAction SilentlyContinue) { throw "$cmd created a service without elevation" }
           }
