@@ -425,6 +425,162 @@ pub(crate) mod win {
         Ok(())
     }
 
+    /// Makes Administrators the owner of `path`. For a file this program has just written into a
+    /// folder it made: the process that writes it may be an elevated administrator whose files are
+    /// owned by that one account, and a file owned by a person is not one we trust to run.
+    pub(crate) fn set_owner_administrators(path: &Path) -> std::io::Result<()> {
+        use std::os::windows::ffi::OsStrExt;
+        use winapi::um::aclapi::SetNamedSecurityInfoW;
+        let mut sid = [0u8; MAX_SID];
+        let mut len = MAX_SID as DWORD;
+        let made = unsafe {
+            CreateWellKnownSid(
+                WIN_BUILTIN_ADMINISTRATORS_SID as _,
+                null_mut(),
+                sid.as_mut_ptr() as PSID,
+                &mut len,
+            )
+        };
+        if made == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let status = unsafe {
+            SetNamedSecurityInfoW(
+                wide.as_mut_ptr(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                sid.as_mut_ptr() as PSID,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+            )
+        };
+        if status != 0 {
+            return Err(std::io::Error::from_raw_os_error(status as i32));
+        }
+        Ok(())
+    }
+
+    /// Whether this process runs as LocalSystem.
+    pub(crate) fn current_process_is_system() -> bool {
+        use winapi::um::handleapi::CloseHandle;
+        use winapi::um::processthreadsapi::{GetCurrentProcess, OpenProcessToken};
+        use winapi::um::securitybaseapi::GetTokenInformation;
+        use winapi::um::winnt::TOKEN_USER;
+        const TOKEN_QUERY: DWORD = 0x0008;
+        const TOKEN_USER_CLASS: u32 = 1;
+        unsafe {
+            let mut token = null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+                return false;
+            }
+            let mut len: DWORD = 0;
+            GetTokenInformation(token, TOKEN_USER_CLASS as _, null_mut(), 0, &mut len);
+            let mut system = false;
+            if len as usize >= size_of::<TOKEN_USER>() {
+                let mut buffer = vec![0u8; len as usize];
+                if GetTokenInformation(token, TOKEN_USER_CLASS as _, buffer.as_mut_ptr() as _, len, &mut len) != 0 {
+                    let user: TOKEN_USER = std::ptr::read_unaligned(buffer.as_ptr() as *const TOKEN_USER);
+                    system = sid_is(WIN_LOCAL_SYSTEM_SID, user.User.Sid);
+                }
+            }
+            CloseHandle(token);
+            system
+        }
+    }
+
+    /// The system folder, from `GetSystemDirectoryW`.
+    pub(crate) fn system_directory() -> Option<std::path::PathBuf> {
+        use std::os::windows::ffi::OsStringExt;
+        let mut buffer = [0u16; 260];
+        let len = unsafe {
+            winapi::um::sysinfoapi::GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32)
+        } as usize;
+        if len == 0 || len >= buffer.len() {
+            return None;
+        }
+        Some(std::path::PathBuf::from(std::ffi::OsString::from_wide(&buffer[..len])))
+    }
+
+    /// Whether this process's token is elevated (an administrator's full token, or SYSTEM).
+    pub(crate) fn current_process_is_elevated() -> bool {
+        use winapi::um::handleapi::CloseHandle;
+        use winapi::um::processthreadsapi::{GetCurrentProcess, OpenProcessToken};
+        use winapi::um::securitybaseapi::GetTokenInformation;
+        const TOKEN_QUERY: DWORD = 0x0008;
+        const TOKEN_ELEVATION_CLASS: u32 = 20;
+        unsafe {
+            let mut token = null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+                return false;
+            }
+            let mut elevation: DWORD = 0;
+            let mut len: DWORD = 0;
+            let ok = GetTokenInformation(
+                token,
+                TOKEN_ELEVATION_CLASS as _,
+                &mut elevation as *mut DWORD as _,
+                size_of::<DWORD>() as DWORD,
+                &mut len,
+            ) != 0;
+            CloseHandle(token);
+            ok && elevation != 0
+        }
+    }
+
+    /// Creates the folder `path` with a protected DACL: SYSTEM and Administrators full control,
+    /// everyone else read and execute, nothing inherited from above, inheritable by what is made
+    /// inside. Owned by Administrators where the caller may assign that (SYSTEM and elevated
+    /// administrators may), otherwise by the caller's default owner. Fails if it exists.
+    pub(crate) fn create_protected_dir(path: &Path) -> std::io::Result<()> {
+        for sddl in [
+            "O:BAD:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)(A;OICI;GRGX;;;BU)",
+            "D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)(A;OICI;GRGX;;;BU)",
+        ] {
+            match create_dir_with(path, sddl) {
+                Ok(()) => return Ok(()),
+                // The caller may not assign that owner: try without naming one.
+                Err(err) if err.raw_os_error() == Some(1307) && sddl.starts_with("O:") => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(std::io::Error::new(std::io::ErrorKind::Other, "cannot create a protected folder"))
+    }
+
+    fn create_dir_with(path: &Path, sddl: &str) -> std::io::Result<()> {
+        use std::os::windows::ffi::OsStrExt;
+        use winapi::um::fileapi::CreateDirectoryW;
+        use winapi::um::minwinbase::SECURITY_ATTRIBUTES;
+        let sddl_wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+        let ok = unsafe {
+            winapi::shared::sddl::ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl_wide.as_ptr(),
+                1, // SDDL_REVISION_1
+                &mut descriptor,
+                null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut attributes = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as DWORD,
+            lpSecurityDescriptor: descriptor,
+            bInheritHandle: 0,
+        };
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let created = unsafe { CreateDirectoryW(wide.as_ptr(), &mut attributes) };
+        let error = std::io::Error::last_os_error();
+        unsafe { LocalFree(descriptor as _) };
+        if created == 0 {
+            Err(error)
+        } else {
+            Ok(())
+        }
+    }
+
     /// `FOLDERID_ProgramData`, or `None` if the shell cannot say.
     pub(crate) fn program_data() -> Option<std::path::PathBuf> {
         use std::os::windows::ffi::OsStringExt;

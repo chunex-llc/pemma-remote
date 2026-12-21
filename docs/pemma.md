@@ -224,12 +224,182 @@ URL is dropped, so the connection window never fetches one.
 
 ## The connection manager's pipe
 
-Before the host uses the connection manager's pipe (`\\.\pipe\RustDesk\query_cm`) it asks who serves it
+Before the host uses the connection manager's pipe (`\\.\pipe\Pemma Support\query_cm`) it asks who serves it
 (`GetNamedPipeServerProcessId`): the process must run as SYSTEM or as the user logged on to the session
 the **host process itself runs in** (a token SID comparison against that session's user), and must be
 this program's image. A pipe served by any other account or program is treated as no connection manager
 at all: nothing is sent to it and nothing it says is read. On macOS the connection manager's socket must
 be served by uid 0 or the console user (`getpeereid`) before it is used.
+
+## What a salon sees
+
+Everything a salon sees says **Pemma Support**: the product name is set once, in `pemma::brand`
+(RustDesk's "custom client" name, applied wherever the program starts), so window titles, the tray,
+notifications, the service name, and the folders the program chooses (its config and log folders are
+named `Pemma Support`) all use it. Windows file properties say ProductName "Pemma Support", CompanyName
+"Chunex LLC"; the macOS bundle is `Pemma Support.app`, identifier `com.pemma.support.remote`. The icons
+are the Pemma app icon (`res/pemma/make-icons.py` makes every size from `res/pemma/icon-only.png`). The
+internal names (crates, modules, IPC names other than the connection manager's, protocol strings) are
+unchanged, to keep the diff against upstream small. The connection manager's pipe name follows the
+product name, `\\.\pipe\Pemma Support\query_cm`.
+
+- **The small window.** Opening the program, from the Start menu or the tray, shows one small window:
+  "Pemma Support", one sentence saying Pemma staff can connect to help when the salon asks, the version
+  and an About link. It starts no service, takes no connection and has no settings, ID, password,
+  address book, account or server configuration, and no field to connect to another desktop.
+- **The tray.** The tray icon's menu has "Open Pemma Support" and "About". There is no way to stop the
+  service from it. **About is a window of its own** (the program started again with `--about`, titled
+  "Pemma Support - About"), so it opens whether or not the small window is already open: on Windows the
+  program's start-up looks for a window of that title and, if it finds one, only brings it to the front
+  (`flutter/windows/runner/main.cpp`); on macOS the tray does not start a second one while one is open.
+- **The banner.** While a session is open, an always-on-top banner on the PC's desktop says "Pemma
+  Support is connected" with the elapsed time and a **Disconnect** button that ends the session (a salon
+  can always stop being watched). It has nothing else: no name, no permissions, no chat. It is the host's
+  connection window, so it appears when the first connection of a session is authorised and goes when the
+  last one ends. No setting hides it. What holds, per platform:
+  - **Both.** The window's close and minimise are ignored. **Every second** a timer shows it again if it
+    was hidden, restores it if it was minimised, puts it back at the top of the screen if it is no longer
+    mostly on any screen (dragged away, or a monitor unplugged), and asserts "always on top". **The host
+    ends the session when the banner goes away:** if the banner cannot be started, or its end of the
+    connection closes for any reason (the process was ended, crashed, or closed the connection cleanly),
+    the host sends itself a connection-manager error and closes the session (`CmErr` then `on_close`,
+    `src/server/connection.rs`). A clean close ends the session too: the read of the pipe fails with
+    "reset by the peer", which is an error.
+  - **Windows.** Two cases leave the session running with no banner: at the login screen (there is no
+    user desktop to show it on), and when the failure is that `explorer.exe` is not running. **Not
+    prevented:** a process running as the session user can move the banner to another virtual desktop (it
+    stays up and the host sees nothing wrong, but the person looking at the first desktop does not see
+    it), cover it with another always-on-top window for the part of a second between two ticks, or end it
+    (which ends the session).
+  - **macOS.** Since this slice the host ends the session when the banner goes away on macOS too (it did
+    not before: the error was sent on Windows only). The banner is a process with no Dock icon and no menu
+    bar (`NSApplication` activation policy "accessory"), and the menu items Quit, Hide and Hide Others
+    are removed from it, so ⌘Q and ⌘H do nothing (`flutter/macos/Runner/AppDelegate.swift`). Force Quit,
+    Activity Monitor or `kill` end the process, and so the session. **Not prevented:** moving the banner
+    to another Space. The exceptions above are Windows-only: macOS has no login-screen case and no
+    `explorer.exe`. None of this has been seen on a real Mac.
+- **About.** "Pemma Support remote screen", the version, "Based on RustDesk, Copyright © 2026 Purslane
+  Tech Pte. Ltd. Licensed under the GNU Affero General Public License v3.0." (upstream's own copyright
+  line), a link to the source (`https://github.com/chunex-llc/pemma-remote`) and to the licence text
+  (`LICENCE` in the repository). `LICENCE` and upstream's notices are unchanged.
+
+Screenshots of the three views are in `docs/screens/` (`small-window.png`, `about.png`, `banner.png`).
+They are the Flutter widgets rendered to PNG by `flutter test test/pemma_screens_test.dart
+--update-goldens` (on Linux, with the Material fonts), at the size of their windows, **without the
+operating system's window frame**: they show the content, not a screenshot of the running program.
+
+## One file per platform
+
+The release is one self-contained program per OS and CPU: the updater allows at most 16 files per
+release and checks a signature on each, so there are no loose DLLs or asset folders.
+
+- **Windows (x64 and ARM64): `pemma-support-remote.exe`.** A small packer (`libs/portable`) with the
+  whole Flutter application compressed inside. `pemma-support-remote.exe --version` prints
+  `MAJOR.MINOR.PATCH` (the version in the root `Cargo.toml`) and exits without unpacking or showing
+  anything.
+  - **A user running it** gets the small window, whoever they are: an elevated run with no arguments,
+    or one under a name that used to switch quick support on (`-qs-`), is the same small window and
+    nothing else. It unpacks into the user's own `%LOCALAPPDATA%\pemma-support-remote` and starts nothing
+    privileged.
+  - **Privileged runs** (the LocalSystem service, and the two install commands below) unpack **only** into
+    `%ProgramData%\PemmaSupportRemote\<version>-<build>`, created with a protected DACL (SYSTEM and
+    Administrators full control, everyone else read and run, nothing inherited, owned by Administrators or
+    SYSTEM). A folder that is already there is checked, never adopted: if it (or the
+    `PemmaSupportRemote` folder above it) is not one only SYSTEM and Administrators own and can change
+    (a user made it first, say, or it is a link), it is **moved aside** to
+    `PemmaSupportRemote.refused-<time>-<pid>` next to it, nothing is run from it, a fresh protected folder
+    is made, and `--uninstall-service` removes the moved folders too. After unpacking, **every file** in it
+    is checked with the same owner and DACL rule as `session.json`'s folders (owner SYSTEM or
+    Administrators, no other account may write, one link). Anything that fails is refused and nothing
+    runs from there. Every path in the package is checked to stay inside the folder it is unpacked into.
+    The unpacked program (`--service`, `--server`) checks the folder it runs from again on every start
+    and exits if it fails. **That check runs after the program's first libraries have loaded**, so the
+    folder's protection at unpack time is the real protection, and the file itself must be run from
+    a folder only administrators can write (the updater stages it in its own protected folder; a copy in
+    Downloads that an administrator runs by hand is the administrator's choice). Before anything else
+    loads, the file and the unpacked program restrict where libraries are loaded from to the system
+    folder and their own folder (`SetDllDirectory("")`, `SetDefaultDllDirectories`); what the loader
+    brings in before that, from the file's own folder, is not covered by this.
+  - **The commands.** The single file acts on `--version`, `--install-service`, `--uninstall-service`
+    and the program's own `--tray`, `--about`, `--cm`, `--service`, `--server` and the helpers the host
+    starts. Anything else (`--install`, `--update`, `--elevate`, `--quick_support`, `--portable-service`,
+    `--connect`, ...) is refused, with exit code 1, before anything is unpacked, and again by the
+    program inside (`libs/pemma-gate/src/commands.rs`). A process running as SYSTEM never starts a
+    window.
+- **macOS (Apple silicon): `pemma-support-remote-macos-arm64.zip`**, the `Pemma Support.app` bundle
+  (`ditto`, which keeps its links).
+
+### The command lines an installer uses (Windows, run elevated)
+
+| Purpose | Command |
+|---|---|
+| Install and start the service | `pemma-support-remote.exe --install-service` |
+| Stop and remove it | `pemma-support-remote.exe --uninstall-service` |
+| Version | `pemma-support-remote.exe --version` |
+
+Both commands **refuse, before touching the disk, unless the process is elevated** (an administrator's
+full token, or SYSTEM): they print that they need an elevated prompt and exit with **5** (access
+denied), so an installer can tell that from a failure (1).
+
+`--install-service` unpacks into `%ProgramData%\PemmaSupportRemote\<version>-<build>\` (see above for
+a folder that is there already), then creates the service **`Pemma Support`** (display name "Pemma
+Support") with `sc.exe`, called by its full path in the system folder (as `taskkill` is): `binPath=
+"\"%ProgramData%\PemmaSupportRemote\<version>-<build>\pemma-support-remote.exe\" --service" start= auto
+obj= LocalSystem`, restart on failure after 5 s, and starts it. If the service already exists it is
+stopped, pointed at the new folder and started; the folders of other builds are removed.
+`--uninstall-service` stops the service, deletes it, **ends every process still running a program from
+the unpack folder** (the tray, the banner, the host of a session), and deletes
+`%ProgramData%\PemmaSupportRemote` (and any folder moved aside), so it also works right after a session.
+Both exit 1 with a message on failure (5 if not elevated). (An installer that runs these as one step among its own is the
+next slice; this one writes none.)
+
+Where files end up: the unpacked application in `%ProgramData%\PemmaSupportRemote\<version>-<build>\`;
+state and logs under the SYSTEM profile's `Pemma Support` folder; `session.json` in
+`%ProgramData%\PemmaSupportUpdate\remote\` (the updater's, not this program's).
+
+## Nothing elevates itself
+
+The only privileged process is the installed service, started by the service manager (Windows) or launchd
+(macOS) from the protected folder, and what it starts. No other code path elevates, runs as SYSTEM or
+another account, or starts a server. `pemma::SELF_ELEVATION_ALLOWED` is `false`, and every place that
+would elevate asks it first and is refused. What was removed or shut, and where:
+
+- **Quick support** (upstream starts a SYSTEM copy of the program, with a SYSTEM Flutter window, when an
+  administrator runs the file with no arguments, or the file's name contains `-qs-`, or the option
+  `pre-elevate-service` is `Y`): the code that decided that is gone from `src/core_main.rs`, the packer no
+  longer passes `--quick_support`, and the option and the name do nothing.
+- **`--portable-service`, `--elevate`, `--run-as-system`, `--quick_support`**, and the portable service
+  itself (`start_portable_service` in `src/server/portable_service.rs`, also reachable from a viewer's
+  elevation request and from the connection window): refused.
+- **UAC prompts and run-as-SYSTEM relaunches** (`run_uac`, `elevate`, `run_as_system`,
+  `elevate_or_run_as_system` in `src/platform/windows.rs`), **the elevated installer handoff**
+  (`launch_elevated`, which every install, update and uninstall batch goes through), upstream's
+  `--service-control` command in the runner (`flutter/windows/runner/main.cpp`).
+- **On macOS** every `osascript ... with administrator privileges` (installing the daemon, updating,
+  uninstalling, `elevate`).
+- **Upstream's installer, updater and tools** (`--install`, `--silent-install`, `--update`, `--uninstall`,
+  `--install-idd`, `--install-remote-printer`, `--config`, `--option`, `--password`, `--assign`, ...) and
+  **viewer windows from a command line** (`--connect`, `--file-transfer`, `--terminal`, ..., and the
+  Flutter `multi_window` argument): refused by `commands.rs`, which both programs ask first.
+
+**Privacy mode** (a controller's tool on a service) needs a copy of `RuntimeBroker.exe` named
+`RuntimeBroker_pemma.exe` next to the program. Upstream made that copy with a batch file run elevated,
+which this program does not do, and which its own check of the application name refused once the name had
+a space in it ("Pemma Support"), so the copy was never made. The copy is now made directly: by the
+privileged unpack (before the files are checked), and, if it is missing or differs, by the host, which
+runs as SYSTEM from the protected folder, with the system's own `taskkill` and `fs::copy`. The CI service
+run checks the copy is there. Privacy mode itself (the window broker and the injection) has not been run
+on a real PC.
+
+## No network
+
+The host makes no connection of its own. Removed from the source: the rendezvous mediator (ID server
+registration, hole punching, relay, LAN listener), LAN discovery and Wake-on-LAN, the heartbeat to the
+API server, the account and OpenID sign-in, recording upload, the update downloader and updater. Kept in
+the source because FFI signatures or platform code still refer to them, and shut by a check of
+`pemma::NO_OUTSIDE_NETWORK` that returns an error first: the HTTP functions of `src/common.rs`
+(`post_request_`, `get_http_response_async`, `tcp_proxy_request`, `do_check_software_update`), the NAT and
+IPv6/STUN tests, the audit posts, the Telegram 2FA message, and every Dart HTTP call (`HttpService`).
 
 ## Cut points in upstream files
 
@@ -245,6 +415,14 @@ service role is wired in at `run_service` and `launch_server` in `src/platform/w
 
 ## Build and CI
 
-`.github/workflows/pemma.yml` runs the Rust tests on Linux and builds the host for Windows x64,
-Windows ARM64 and macOS (Apple silicon), unsigned, uploading the build as workflow artifacts. It signs
-and publishes nothing. Linux, Android, iOS and web are not built.
+`.github/workflows/pemma.yml` runs the Rust tests on Linux and builds, unsigned, one file per platform
+as workflow artifacts: `pemma-support-remote-windows-x64` and `pemma-support-remote-windows-arm64`
+(each holds `pemma-support-remote.exe`) and `pemma-support-remote-macos-arm64`
+(`pemma-support-remote-macos-arm64.zip`). On each Windows runner it also checks the file (`--version`,
+file properties, nothing unpacked), that upstream's commands are refused, that an elevated run with no
+arguments (and under the `-qs-` name) starts nothing as SYSTEM, that the install commands refuse when not
+elevated (if the runner can drop its elevation, and says so if it cannot), that a folder a user made is
+moved aside, and then installs it as the LocalSystem service, checks every folder and file for any write
+access by Everyone, Authenticated Users, INTERACTIVE or Users, checks the service listens on
+`127.0.0.1:21118` from the protected folder, starts processes from the folder and removes everything while
+they run. It signs and publishes nothing. Linux, Android, iOS and web are not built.

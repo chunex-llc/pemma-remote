@@ -26,7 +26,7 @@ libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 socket2 = "0.5"
-winapi = { version = "0.3", features = ["accctrl", "aclapi", "combaseapi", "fileapi", "knownfolders", "minwindef", "ntdef", "minwinbase", "sddl", "securitybaseapi", "shlobj", "winbase", "winerror", "winnt", "winsock2"] }
+winapi = { version = "0.3", features = ["accctrl", "aclapi", "combaseapi", "fileapi", "handleapi", "knownfolders", "minwindef", "ntdef", "minwinbase", "processthreadsapi", "sddl", "securitybaseapi", "shlobj", "sysinfoapi", "winbase", "winerror", "winnt", "winsock2"] }
 
 [dev-dependencies]
 tempfile = "3"

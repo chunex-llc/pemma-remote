@@ -21,12 +21,24 @@ const std::vector<std::string> parameters_white_list = {"--install", "--cm"};
 
 const wchar_t* getWindowClassName();
 
+#ifndef LOAD_LIBRARY_SEARCH_APPLICATION_DIR
+#define LOAD_LIBRARY_SEARCH_APPLICATION_DIR 0x00000200
+#endif
+#ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
+#define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
+#endif
+
 int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
                       _In_ wchar_t *command_line, _In_ int show_command)
 {
-  if (auto result = service_control::HandleCommand(command_line)) {
-    return static_cast<int>(*result);
-  }
+  // Pemma Support: before anything else is loaded, libraries come from this folder and the
+  // system folder only, never from the current folder or the PATH.
+  ::SetDllDirectoryW(L"");
+  ::SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_APPLICATION_DIR |
+                             LOAD_LIBRARY_SEARCH_SYSTEM32);
+  // Pemma Support: upstream's `--service-control` command (create or remove any service, as an
+  // administrator) is not offered; the installer's own commands are `--install-service` and
+  // `--uninstall-service` of the single file.
   HINSTANCE hInstance = LoadLibraryA("librustdesk.dll");
   if (!hInstance)
   {
@@ -84,7 +96,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
         command_line_arguments.end());
   }
 
-  std::wstring app_name = L"RustDesk";
+  std::wstring app_name = L"Pemma Support";
   FUNC_RUSTDESK_GET_APP_NAME get_rustdesk_app_name = (FUNC_RUSTDESK_GET_APP_NAME)GetProcAddress(hInstance, "get_rustdesk_app_name");
   if (get_rustdesk_app_name) {
     wchar_t app_name_buffer[512] = {0};
@@ -93,9 +105,22 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
     }
   }
 
+  // About is its own small window, so the tray can open it whether or not the main window is
+  // open: a second request only brings the one that is open to the front.
+  const bool is_about_page =
+      !command_line_arguments.empty() && command_line_arguments.front() == "--about";
+  if (is_about_page) {
+    HWND about = ::FindWindowW(getWindowClassName(), (app_name + L" - About").c_str());
+    if (about != NULL) {
+      ::ShowWindow(about, SW_RESTORE);
+      ::SetForegroundWindow(about);
+      return EXIT_SUCCESS;
+    }
+  }
+
   // Uri links dispatch
   HWND hwnd = ::FindWindowW(getWindowClassName(), app_name.c_str());
-  if (hwnd != NULL) {
+  if (hwnd != NULL && !is_about_page) {
     // Allow multiple flutter instances when being executed by parameters
     // contained in whitelists.
     bool allow_multiple_instances = false;
@@ -174,6 +199,8 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   std::wstring window_title;
   if (is_cm_page) {
     window_title = app_name + L" - Connection Manager";
+  } else if (is_about_page) {
+    window_title = app_name + L" - About";
   } else if (is_install_page) {
     window_title = app_name + L" - Install";
   } else {

@@ -12,6 +12,73 @@ use hbb_common::{allow_err, log};
 
 use crate::server::{create_tcp_connection, new as new_server, ConnectionMeta, ServerPtr};
 
+/// What a salon sees: every place the program names itself uses this.
+pub const PRODUCT_NAME: &str = "Pemma Support";
+
+/// Names the product, once, before anything reads the name: the window titles, the tray, the
+/// notifications, the service and the folders the program chooses (its config and log folders are
+/// named after it). RustDesk's own "custom client" mechanism is how a rebranded build does this.
+pub fn brand() {
+    if let Ok(mut name) = hbb_common::config::APP_NAME.write() {
+        *name = PRODUCT_NAME.to_owned();
+    }
+}
+
+/// A salon's copy never starts a server of its own from the small window, never elevates itself
+/// and never starts quick support.
+pub const GUI_STARTS_SERVER: bool = false;
+
+/// Nothing in this program elevates itself, runs itself as SYSTEM or another account, or starts a
+/// server by its own choice. The only privileged process is the installed service, which the
+/// service manager (Windows) or launchd (macOS) starts from the protected folder, and what it
+/// starts in turn. Every place upstream would elevate (a UAC prompt, a run-as-SYSTEM relaunch, the
+/// portable service of "quick support", an installer or updater handoff, `osascript` with
+/// administrator privileges) asks here first, and is refused.
+pub const SELF_ELEVATION_ALLOWED: bool = false;
+
+/// The error for a place that would elevate, in the shape those places return.
+pub fn refuse_elevation<T>(what: &str) -> hbb_common::ResultType<T> {
+    log::error!("Pemma Support: refusing to elevate ({})", what);
+    hbb_common::bail!("Pemma Support never elevates itself ({})", what)
+}
+
+pub use pemma_gate::commands::{arguments_allowed, shows_a_window};
+
+/// Whether a privileged process (the service, the per-session host) may run from where this
+/// program is. On Windows the program runs from a folder it unpacked into, and that folder must be
+/// one only SYSTEM and Administrators can change; anything else is refused. Elsewhere there is no
+/// unpack folder.
+pub fn privileged_start_allowed() -> bool {
+    #[cfg(windows)]
+    {
+        let Ok(exe) = std::env::current_exe() else {
+            log::error!("Pemma Support: cannot tell where this program is running from");
+            return false;
+        };
+        let Some(dir) = exe.parent() else { return false };
+        let checked = pemma_gate::install::check_install_folder(dir)
+            .and_then(|_| pemma_gate::install::check_install_file(&exe));
+        if let Err(why) = checked {
+            log::error!("Pemma Support: refusing to run privileged from here: {}", why);
+            return false;
+        }
+    }
+    true
+}
+
+/// The folder and program this process runs from, if that is the unpack folder of an installed
+/// service (so the rest of the program knows it is "installed").
+#[cfg(windows)]
+pub fn installed_location() -> Option<(String, String)> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    if pemma_gate::install::is_in_install_root(dir) {
+        Some((dir.to_string_lossy().into_owned(), exe.to_string_lossy().into_owned()))
+    } else {
+        None
+    }
+}
+
 /// Runs the host (the per-session `--server` process): it listens for nothing. The long-lived
 /// privileged service owns the one listener and the token gate, and hands each admitted
 /// connection to this process, the host it launched; this side takes the socket and carries on
@@ -137,11 +204,15 @@ where
                 )
                 .await
             }),
-            Err(err) => log::error!("Pemma Support: cannot start the service listener: {}", err),
+            Err(err) => {
+                // No listener means no remote screen at all: stop, and let the system restart us.
+                log::error!("Pemma Support: cannot start the service listener: {}", err);
+                std::process::exit(1);
+            }
         });
     if let Err(err) = runtime {
         log::error!("Pemma Support: cannot start the service listener: {}", err);
-        return;
+        std::process::exit(1);
     }
     let launcher = std::thread::Builder::new()
         .name("pemma-host-launcher".to_owned())
@@ -182,6 +253,7 @@ where
         });
     if let Err(err) = launcher {
         log::error!("Pemma Support: cannot start the host launcher: {}", err);
+        std::process::exit(1);
     }
 }
 
@@ -204,10 +276,15 @@ fn has_exited(child: &std::process::Child) -> bool {
         return true;
     }
     #[cfg(target_os = "linux")]
-    let pid = unsafe { info.si_pid() };
+    let (pid, code) = unsafe { (info.si_pid(), info.si_code) };
     #[cfg(not(target_os = "linux"))]
-    let pid = info.si_pid;
-    pid != 0
+    let (pid, code) = (info.si_pid, info.si_code);
+    // Only a child that is gone counts. `waitid` can also return for one that stopped or
+    // continued (Darwin), and that one is still running. Same values on Linux and Darwin.
+    const CLD_EXITED: i32 = 1;
+    const CLD_KILLED: i32 = 2;
+    const CLD_DUMPED: i32 = 3;
+    pid != 0 && matches!(code, CLD_EXITED | CLD_KILLED | CLD_DUMPED)
 }
 
 #[cfg(unix)]
@@ -291,6 +368,17 @@ pub fn permission(option: &str) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_arguments_is_the_small_window_whoever_runs_it() {
+        // Quick support came from the file's name (`-qs-`), an option (`pre-elevate-service`) or an
+        // elevated run with no arguments. None of them is a command line, and the code that read
+        // them is gone.
+        assert!(arguments_allowed(&[]));
+        assert!(shows_a_window(&[]));
+        assert!(!SELF_ELEVATION_ALLOWED);
+        assert!(refuse_elevation::<()>("test").is_err());
+    }
 
     #[test]
     fn features_outside_the_scope_are_off_and_the_scope_is_on() {
@@ -378,6 +466,15 @@ mod tests {
         assert!(!super::has_exited(&running));
         running.kill().ok();
         running.wait().ok();
+    }
+
+    #[test]
+    fn the_product_is_named_pemma_support_and_the_version_is_the_cargo_one() {
+        assert_eq!(PRODUCT_NAME, "Pemma Support");
+        // One place: the program reads its version from the root Cargo.toml.
+        assert_eq!(crate::VERSION, env!("CARGO_PKG_VERSION"));
+        let parts: Vec<&str> = crate::VERSION.split('.').collect();
+        assert_eq!(parts.len(), 3);
     }
 
     #[test]

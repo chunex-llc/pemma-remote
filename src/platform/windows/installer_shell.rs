@@ -228,6 +228,10 @@ pub(super) fn launch_elevated(
     parameters: &str,
     show: bool,
 ) -> ResultType<ProcessHandle> {
+    if !crate::pemma::SELF_ELEVATION_ALLOWED {
+        let _ = (executable, parameters, show);
+        return crate::pemma::refuse_elevation("elevated installer");
+    }
     let parameter_chars = parameters.encode_utf16().count();
     if parameter_chars >= WIN7_SHELL_EXECUTE_MAX_PARAMETER_CHARS {
         bail!("Elevated command is too long: {parameter_chars} UTF-16 characters");

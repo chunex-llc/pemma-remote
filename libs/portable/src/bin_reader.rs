@@ -209,11 +209,16 @@ impl BinaryData {
         buf
     }
 
-    pub fn write_to_file(&self, prefix: &Path) {
-        let p = prefix.join(&self.path);
+    /// Writes the file under `prefix`. The path comes from the package inside this program and
+    /// must stay inside `prefix`: one that would leave it (`..`, an absolute path, a drive) is
+    /// refused rather than written.
+    pub fn write_to_file(&self, prefix: &Path) -> Result<(), String> {
+        let p = crate::resolve_within(prefix, &self.path)
+            .ok_or_else(|| format!("{} would be unpacked outside {}", self.path, prefix.display()))?;
         if let Some(parent) = p.parent() {
             if !parent.exists() {
-                let _ = fs::create_dir_all(parent);
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("cannot create {}: {}", parent.display(), e))?;
             }
         }
         if p.exists() {
@@ -224,13 +229,13 @@ impl BinaryData {
             if digest == md5_record {
                 // same, skip this file
                 println!("skip {}", &self.path);
-                return;
+                return Ok(());
             } else {
                 println!("writing {}", p.display());
                 println!("{} -> {}", md5_record, digest)
             }
         }
-        let _ = fs::write(p, self.decompress());
+        fs::write(&p, self.decompress()).map_err(|e| format!("cannot write {}: {}", p.display(), e))
     }
 }
 
@@ -255,6 +260,23 @@ impl BinaryReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_path_that_would_leave_the_folder_is_refused_not_written() {
+        let base = std::env::temp_dir().join(format!("pemma-unpack-test-{}", std::process::id()));
+        let folder = base.join("inside");
+        std::fs::create_dir_all(&folder).unwrap();
+        for bad in ["../outside.txt", "..\\outside.txt", "/outside.txt", "C:\\outside.txt", "a/../../outside.txt", ""] {
+            let file = BinaryData { md5_code: b"x", raw: &[], path: bad.to_owned() };
+            assert!(file.write_to_file(&folder).is_err(), "{bad:?}");
+        }
+        assert!(!base.join("outside.txt").exists());
+        // A path inside is written (an empty brotli stream decodes to nothing).
+        let file = BinaryData { md5_code: b"x", raw: &[], path: "./data/a.txt".to_owned() };
+        assert!(file.write_to_file(&folder).is_ok());
+        assert!(folder.join("data").join("a.txt").exists());
+        std::fs::remove_dir_all(&base).ok();
+    }
 
     // Builds a blob in the same layout generate.py writes, so these tests pin the
     // cross-language format contract as well as the merge rules.

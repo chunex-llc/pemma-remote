@@ -61,3 +61,9 @@ flutter/web/
 # Local git worktrees
 .worktrees/
 flutter/*.sh
+
+# Pemma Support: the icon source and what the icon script makes, and the screenshots, are kept.
+!res/pemma/*.png
+!res/pemma/*.svg
+!flutter/assets/icon.png
+!docs/screens/*.png

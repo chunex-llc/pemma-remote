@@ -3033,16 +3033,21 @@ impl Connection<'_> {
     fn try_start_cm_ipc(&mut self) {
         if let Some(p) = self.start_cm_ipc_para.take() {
             tokio::spawn(async move {
-                #[cfg(windows)]
                 let tx_from_cm_clone = p.tx_from_cm.clone();
                 if let Err(err) = start_ipc(p.rx_to_cm, p.tx_from_cm).await {
                     log::warn!("ipc to connection manager exit: {}", err);
+                    // Pemma Support: the banner is part of the session. When it goes away, whether
+                    // it could not start, was quit, or its end of the pipe closed, the session ends
+                    // (on macOS as well as Windows). The two exceptions are Windows-only: at the
+                    // login screen there is no desktop to show it on, and a PC with no explorer.exe
+                    // cannot start it.
                     // https://github.com/rustdesk/rustdesk-server-pro/discussions/382#discussioncomment-10525725, cm may start failed
                     #[cfg(windows)]
-                    if !crate::platform::is_prelogin()
-                        && !err.to_string().contains(crate::platform::EXPLORER_EXE)
-                        && !crate::hbbs_http::sync::is_pro()
-                    {
+                    let banner_not_expected = crate::platform::is_prelogin()
+                        || err.to_string().contains(crate::platform::EXPLORER_EXE);
+                    #[cfg(not(windows))]
+                    let banner_not_expected = false;
+                    if !banner_not_expected && !crate::hbbs_http::sync::is_pro() {
                         allow_err!(tx_from_cm_clone.send(Data::CmErr(err.to_string())));
                     }
                 }

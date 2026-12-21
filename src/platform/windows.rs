@@ -1468,41 +1468,57 @@ pub fn check_update_broker_process() -> ResultType<()> {
     let cur_exe = cur_dir.join(process_exe);
 
     // Force update broker exe if failed to check modified time.
-    let cmds = format!(
-        "
-        chcp 65001
-        taskkill /F /IM {process_exe}
-        copy /Y \"{origin_process_exe}\" \"{cur_exe}\"
-    ",
-        cur_exe = cur_exe.to_string_lossy(),
-    );
-
-    if !std::path::Path::new(&cur_exe).exists() {
-        run_cmds(cmds, false, "update_broker")?;
-        return Ok(());
-    }
-
-    let ori_modified = fs::metadata(origin_process_exe)?.modified()?;
-    if let Ok(metadata) = fs::metadata(&cur_exe) {
-        if let Ok(cur_modified) = metadata.modified() {
-            if cur_modified == ori_modified {
-                return Ok(());
-            } else {
-                log::info!(
-                    "broker process updated, modify time from {:?} to {:?}",
-                    cur_modified,
-                    ori_modified
-                );
+    if cur_exe.exists() {
+        let ori_modified = fs::metadata(origin_process_exe)?.modified()?;
+        if let Ok(metadata) = fs::metadata(&cur_exe) {
+            if let Ok(cur_modified) = metadata.modified() {
+                if cur_modified == ori_modified {
+                    return Ok(());
+                } else {
+                    log::info!(
+                        "broker process updated, modify time from {:?} to {:?}",
+                        cur_modified,
+                        ori_modified
+                    );
+                }
             }
         }
     }
 
-    run_cmds(cmds, false, "update_broker")?;
-
+    // Pemma Support: the copy is made here, directly. Upstream wrote a batch file and ran it
+    // elevated (a UAC prompt), which is never done here (and its check on the application name
+    // refuses "Pemma Support", so the broker was never copied). The host that needs the broker runs
+    // as SYSTEM from the protected folder, which is where the copy goes; anything that cannot write
+    // there gets the error and privacy mode is not started.
+    kill_broker_and_wait();
+    fs::copy(origin_process_exe, &cur_exe).map_err(|e| {
+        anyhow!(
+            "cannot copy {} to {}: {}",
+            origin_process_exe,
+            cur_exe.display(),
+            e
+        )
+    })?;
     Ok(())
 }
 
+/// Ends a running privacy-mode broker, by the system's own `taskkill`, and waits for it.
+fn kill_broker_and_wait() {
+    allow_err!(std::process::Command::new(pemma_gate::install::system32("taskkill.exe"))
+        .args(["/F", "/IM", WIN_TOPMOST_INJECTED_PROCESS_EXE])
+        .creation_flags(winapi::um::winbase::CREATE_NO_WINDOW)
+        .status());
+}
+
 fn get_install_info_with_subkey(subkey: String) -> (String, String, String, String) {
+    // Pemma Support: the program runs from the folder it unpacked into; that is its install.
+    if let Some((dir, exe)) = crate::pemma::installed_location() {
+        let start_menu = format!(
+            "%ProgramData%\\Microsoft\\Windows\\Start Menu\\Programs\\{}",
+            crate::get_app_name()
+        );
+        return (subkey, dir, start_menu, exe);
+    }
     let mut path = get_reg_of(&subkey, "InstallLocation");
     if path.is_empty() {
         path = get_default_install_path();
@@ -2474,6 +2490,10 @@ pub fn run_background(exe: &str, arg: &str) -> ResultType<bool> {
 }
 
 pub fn run_uac(exe: &str, arg: &str) -> ResultType<bool> {
+    if !crate::pemma::SELF_ELEVATION_ALLOWED {
+        let _ = (exe, arg);
+        return crate::pemma::refuse_elevation("UAC prompt");
+    }
     let wop = wide_string("runas");
     let wexe = wide_string(exe);
     let warg;
@@ -2516,6 +2536,10 @@ pub fn elevate(arg: &str) -> ResultType<bool> {
 }
 
 pub fn run_as_system(arg: &str) -> ResultType<()> {
+    if !crate::pemma::SELF_ELEVATION_ALLOWED {
+        let _ = arg;
+        return crate::pemma::refuse_elevation("run as SYSTEM");
+    }
     let exe = std::env::current_exe()?.to_string_lossy().to_string();
     if impersonate_system::run_as_system(&exe, arg).is_err() {
         bail!(format!("Failed to run {} as system", exe));
@@ -2524,6 +2548,11 @@ pub fn run_as_system(arg: &str) -> ResultType<()> {
 }
 
 pub fn elevate_or_run_as_system(is_setup: bool, is_elevate: bool, is_run_as_system: bool) {
+    if !crate::pemma::SELF_ELEVATION_ALLOWED {
+        let _ = (is_setup, is_elevate, is_run_as_system);
+        log::error!("Pemma Support: refusing to elevate or run as SYSTEM");
+        return;
+    }
     // avoid possible run recursively due to failed run.
     log::info!(
         "elevate: {} -> {:?}, run_as_system: {} -> {}",
@@ -4114,7 +4143,8 @@ pub fn handle_service_control() -> Option<std::process::ExitCode> {
         std::process::ExitCode::SUCCESS
     } else {
         eprintln!(
-            "RustDesk service control failed: {}",
+            "{} service control failed: {}",
+            crate::get_app_name(),
             std::io::Error::from_raw_os_error(error as i32)
         );
         std::process::ExitCode::FAILURE
@@ -4254,12 +4284,8 @@ pub fn try_remove_temp_update_files() {
 
 #[inline]
 pub fn try_kill_broker() {
-    allow_err!(std::process::Command::new("cmd")
-        .arg("/c")
-        .arg(&format!(
-            "taskkill /F /IM {}",
-            WIN_TOPMOST_INJECTED_PROCESS_EXE
-        ))
+    allow_err!(std::process::Command::new(pemma_gate::install::system32("taskkill.exe"))
+        .args(["/F", "/IM", WIN_TOPMOST_INJECTED_PROCESS_EXE])
         .creation_flags(winapi::um::winbase::CREATE_NO_WINDOW)
         .spawn());
 }
@@ -4294,7 +4320,7 @@ pub fn message_box(text: &str) {
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect::<Vec<u16>>();
-    let caption = "RustDesk Output"
+    let caption = format!("{} Output", crate::get_app_name())
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect::<Vec<u16>>();
@@ -4450,7 +4476,11 @@ pub fn is_x64() -> bool {
 pub fn try_kill_rustdesk_main_window_process() -> ResultType<()> {
     // Kill rustdesk.exe without extra arg, should only be called by --server
     // We can find the exact process which occupies the ipc, see more from https://github.com/winsiderss/systeminformer
-    let app_name = crate::get_app_name().to_lowercase();
+    // The program's own file name, not the product name: they differ.
+    let app_name = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().to_lowercase()))
+        .unwrap_or_else(|| crate::get_app_name().to_lowercase());
     log::info!("try kill main window process");
     use hbb_common::sysinfo::System;
     let mut sys = System::new();

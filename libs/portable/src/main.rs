@@ -8,6 +8,7 @@ use std::{
 use bin_reader::{normalize_path, BinaryReader};
 
 pub mod bin_reader;
+mod pemma;
 #[cfg(windows)]
 mod ui;
 
@@ -20,6 +21,7 @@ const META_LINE_PREFIX_TIMESTAMP: &str = "timestamp = ";
 const META_LINE_PREFIX_FILE: &str = "file = ";
 const APP_PREFIX: &str = "rustdesk";
 #[cfg(windows)]
+#[allow(dead_code)]
 const VERIFIED_UPDATE_FILE_PREFIX: &str = "rustdesk-verified-";
 const APPNAME_RUNTIME_ENV_KEY: &str = "RUSTDESK_APPNAME";
 #[cfg(windows)]
@@ -65,7 +67,7 @@ fn is_timestamp_matches(dir: &Path, ts: &mut u64) -> bool {
     false
 }
 
-fn write_meta(dir: &Path, ts: u64, package_paths: &[String]) {
+pub(crate) fn write_meta(dir: &Path, ts: u64, package_paths: &[String]) {
     let meta_file = dir.join(APP_METADATA_CONFIG);
     let mut content = format!("{}{}\n", META_LINE_PREFIX_TIMESTAMP, ts);
     for path in package_paths {
@@ -90,7 +92,7 @@ fn previous_package_files(dir: &Path) -> Vec<String> {
 // so the path is rebuilt from plain components rather than joined as written. A
 // prefix, root or parent component would otherwise escape the extraction directory:
 // Path::join replaces the base entirely when given an absolute path.
-fn resolve_within(dir: &Path, relative: &str) -> Option<PathBuf> {
+pub(crate) fn resolve_within(dir: &Path, relative: &str) -> Option<PathBuf> {
     use std::path::Component;
     let mut path = dir.to_path_buf();
     let mut any = false;
@@ -185,7 +187,9 @@ fn setup(
     let mut metadata_paths = reader.package_paths.clone();
     metadata_paths.extend(remove_dropped_package_files(&dir, &reader.package_paths));
     for file in reader.files.iter() {
-        file.write_to_file(&dir);
+        if let Err(why) = file.write_to_file(&dir) {
+            eprintln!("{}", why);
+        }
     }
     write_meta(&dir, ts, &metadata_paths);
     #[cfg(windows)]
@@ -272,46 +276,96 @@ fn execute(path: PathBuf, args: Vec<String>, _ui: bool) {
 }
 
 fn main() -> Result<(), String> {
+    // Before anything else is loaded.
+    #[cfg(windows)]
+    pemma::harden_dll_search();
     let mut args = Vec::new();
-    let mut arg_exe = Default::default();
     let mut i = 0;
     for arg in std::env::args() {
-        if i == 0 {
-            arg_exe = arg.clone();
-        } else {
+        if i > 0 {
             args.push(arg);
         }
         i += 1;
     }
-    let click_setup = args.is_empty() && arg_exe.to_lowercase().ends_with("install.exe");
+    // Before anything is unpacked or shown.
+    if pemma::wants_version(&args) {
+        pemma::print_version();
+        return Ok(());
+    }
+    // Pemma Support: the commands are a short list. The installer's two are the single file's own
+    // (and refuse, before touching the disk, unless elevated); everything else upstream has
+    // (installing itself, updating itself, quick support, a viewer, `--elevate`) is refused here,
+    // before anything is unpacked, and again by the program inside.
     #[cfg(windows)]
-    let quick_support = args.is_empty() && win::is_quick_support_exe(&arg_exe);
-    #[cfg(not(windows))]
-    let quick_support = false;
-
-    #[cfg(windows)]
-    if args.first().is_some_and(|arg| arg == "--update") {
-        if let Err(err) = win::schedule_verified_update_cleanup() {
-            eprintln!("Failed to schedule verified update file cleanup: {}", err);
+    {
+        let service_command = pemma::is_service_command(&args);
+        if service_command && !pemma::may_install() {
+            pemma::out(
+                "Pemma Support: this needs an elevated (Administrator) prompt, and nothing was changed",
+            );
+            // ERROR_ACCESS_DENIED: an installer can tell "not elevated" from a failure (1).
+            std::process::exit(5);
+        }
+        if !service_command && !pemma_gate::commands::arguments_allowed(&args) {
+            pemma::out(&format!("Pemma Support: unknown command {:?}", args.first()));
+            std::process::exit(1);
+        }
+        // A process running as SYSTEM never shows a window, so it does not start the program that
+        // would show one.
+        if !service_command
+            && pemma_gate::commands::shows_a_window(&args)
+            && pemma_gate::install::running_as_system()
+        {
+            std::process::exit(1);
         }
     }
-
     let mut ui = false;
     let reader = BinaryReader::new()?;
-    if let Some(exe) = setup(
-        reader,
-        None,
-        click_setup || args.contains(&"--silent-install".to_owned()),
-        &args,
-        &mut ui,
-    ) {
-        if click_setup {
-            args = vec!["--install".to_owned()];
-        } else if quick_support {
-            args = vec!["--quick_support".to_owned()];
-        }
+    #[cfg(windows)]
+    if pemma::is_privileged_run(&args) {
+        return privileged_run(reader, args);
+    }
+    if let Some(exe) = setup(reader, None, false, &args, &mut ui) {
         execute(exe, args, ui);
     }
+    Ok(())
+}
+
+/// The privileged runs: the LocalSystem service's program, and the installer's commands. They
+/// unpack only into a folder SYSTEM and Administrators alone can write, and refuse any other.
+#[cfg(windows)]
+fn privileged_run(reader: BinaryReader, args: Vec<String>) -> Result<(), String> {
+    let mut ts = 0;
+    let _ = is_timestamp_matches(Path::new(""), &mut ts);
+    let name = pemma::folder_name(ts);
+    let fail = |why: String| -> Result<(), String> {
+        pemma::out(&format!("Pemma Support: {}", why));
+        std::process::exit(1);
+    };
+    if args.first().map(String::as_str) == Some("--uninstall-service") {
+        return match pemma::uninstall_service() {
+            Ok(()) => {
+                pemma::out("Pemma Support: service and files removed");
+                Ok(())
+            }
+            Err(why) => fail(why),
+        };
+    }
+    let dir = match pemma::unpack_protected(&reader, &name, ts) {
+        Ok(dir) => dir,
+        Err(why) => return fail(format!("refusing to run: {}", why)),
+    };
+    let exe = dir.join(reader.exe.trim_start_matches("./").trim_start_matches(".\\"));
+    if args.first().map(String::as_str) == Some("--install-service") {
+        if let Err(why) = pemma::install_service(&exe) {
+            return fail(why);
+        }
+        pemma::remove_other_builds(&dir);
+        pemma::out(&format!("Pemma Support: service installed and started from {}", dir.display()));
+        return Ok(());
+    }
+    // Run as LocalSystem (the service's own copy): the same program, from the protected folder.
+    execute(exe, args, false);
     Ok(())
 }
 
@@ -321,8 +375,9 @@ mod win {
 
     // Used for privacy mode(magnifier impl).
     pub const RUNTIME_BROKER_EXE: &'static str = "C:\\Windows\\System32\\RuntimeBroker.exe";
-    pub const WIN_TOPMOST_INJECTED_PROCESS_EXE: &'static str = "RuntimeBroker_rustdesk.exe";
+    pub const WIN_TOPMOST_INJECTED_PROCESS_EXE: &'static str = "RuntimeBroker_pemma.exe";
 
+    #[allow(dead_code)]
     pub(super) fn schedule_verified_update_cleanup() -> std::io::Result<()> {
         use windows::{
             core::{HSTRING, PCWSTR},
@@ -363,19 +418,11 @@ mod win {
                 }
             }
         }
-        let _allow_err = Command::new("taskkill")
-            .args(&["/F", "/IM", "RuntimeBroker_rustdesk.exe"])
+        let _allow_err = Command::new(pemma_gate::install::system32("taskkill.exe"))
+            .args(&["/F", "/IM", "RuntimeBroker_pemma.exe"])
             .creation_flags(winapi::um::winbase::CREATE_NO_WINDOW)
             .output();
         let _allow_err = std::fs::copy(src, &format!("{}\\{}", dir.to_string_lossy(), tgt));
-    }
-
-    /// Check if the executable is a Quick Support version.
-    /// Note: This function must be kept in sync with `src/core_main.rs`.
-    #[inline]
-    pub(super) fn is_quick_support_exe(exe: &str) -> bool {
-        let exe = exe.to_lowercase();
-        exe.contains("-qs-") || exe.contains("-qs.exe") || exe.contains("_qs.exe")
     }
 }
 

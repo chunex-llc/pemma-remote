@@ -64,46 +64,32 @@ pub fn core_main() -> Option<CoreMainAction> {
         return None;
     }
     let mut args = Vec::new();
-    let mut flutter_args = Vec::new();
+    let flutter_args: Vec<String> = Vec::new();
     let mut i = 0;
-    let mut _is_elevate = false;
-    let mut _is_run_as_system = false;
-    let mut _is_quick_support = false;
-    let mut _is_flutter_invoke_new_connection = false;
     let mut no_server = false;
-    let mut arg_exe = Default::default();
     for arg in std::env::args() {
-        if i == 0 {
-            arg_exe = arg;
-        } else if i > 0 {
-            #[cfg(feature = "flutter")]
-            if [
-                "--connect",
-                "--play",
-                "--file-transfer",
-                "--view-camera",
-                "--port-forward",
-                "--terminal",
-                "--terminal-admin",
-                "--rdp",
-            ]
-            .contains(&arg.as_str())
-            {
-                _is_flutter_invoke_new_connection = true;
-            }
-            if arg == "--elevate" {
-                _is_elevate = true;
-            } else if arg == "--run-as-system" {
-                _is_run_as_system = true;
-            } else if arg == "--quick_support" {
-                _is_quick_support = true;
-            } else if arg == "--no-server" {
+        if i > 0 {
+            // Pemma Support: `--elevate`, `--run-as-system` and `--quick_support` mean nothing
+            // here; they are refused below with every other command that is not Pemma's.
+            if arg == "--no-server" {
                 no_server = true;
             } else {
                 args.push(arg);
             }
         }
         i += 1;
+    }
+    // Pemma Support: the commands this program acts on are a short list (`crate::pemma`). Nothing
+    // else runs, so no command line elevates, runs as SYSTEM, installs, updates or opens a viewer.
+    if !crate::pemma::arguments_allowed(&args) {
+        log::error!("Pemma Support: refusing the command line {:?}", args);
+        return None;
+    }
+    // And no window is ever shown by a process running as SYSTEM.
+    #[cfg(windows)]
+    if crate::pemma::shows_a_window(&args) && pemma_gate::install::running_as_system() {
+        log::error!("Pemma Support: refusing to show a window as SYSTEM");
+        return None;
     }
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     if args.is_empty() {
@@ -141,25 +127,6 @@ pub fn core_main() -> Option<CoreMainAction> {
     if args.contains(&"--connect".to_string()) || args.contains(&"--view-camera".to_string()) {
         base::platform::windows::start_cpu_performance_monitor();
     }
-    #[cfg(feature = "flutter")]
-    if _is_flutter_invoke_new_connection {
-        return core_main_invoke_new_connection(std::env::args()).map(CoreMainAction::StartUi);
-    }
-    let click_setup = cfg!(windows) && args.is_empty() && crate::common::is_setup(&arg_exe);
-    if click_setup && !config::is_disable_installation() {
-        args.push("--install".to_owned());
-        flutter_args.push("--install".to_string());
-    }
-    if args.contains(&"--noinstall".to_string()) {
-        args.clear();
-    }
-    // The portable wrapper injects `--install` when its name ends with `install.exe`,
-    // including `no-install.exe`. Drop the argument instead of exiting so disabled
-    // clients can continue running as portable applications.
-    if config::is_disable_installation() {
-        args.retain(|arg| arg != "--install");
-        flutter_args.retain(|arg| arg != "--install");
-    }
     if args.len() > 0 {
         if args[0] == "--version" {
             println!("{}", crate::VERSION);
@@ -168,15 +135,6 @@ pub fn core_main() -> Option<CoreMainAction> {
             println!("{}", crate::BUILD_DATE);
             return None;
         }
-    }
-    #[cfg(windows)]
-    {
-        _is_quick_support |= !crate::platform::is_installed()
-            && args.is_empty()
-            && (is_quick_support_exe(&arg_exe)
-                || config::LocalConfig::get_option("pre-elevate-service") == "Y"
-                || (!click_setup && crate::platform::is_elevated(None).unwrap_or(false)));
-        crate::portable_service::client::set_quick_support(_is_quick_support);
     }
     let mut log_name = "".to_owned();
     // Keep portable-service logs under a stable directory name.
@@ -199,23 +157,6 @@ pub fn core_main() -> Option<CoreMainAction> {
         return try_send_by_dbus(args[0].clone()).map(CoreMainAction::StartUi);
     }
 
-    #[cfg(windows)]
-    if !crate::platform::is_installed()
-        && args.is_empty()
-        && _is_quick_support
-        && !_is_elevate
-        && !_is_run_as_system
-    {
-        use crate::portable_service::client;
-        if let Err(e) = client::start_portable_service(client::StartPara::Direct) {
-            log::error!("Failed to start portable service: {:?}", e);
-        }
-    }
-    #[cfg(windows)]
-    if !crate::platform::is_installed() && (_is_elevate || _is_run_as_system) {
-        crate::platform::elevate_or_run_as_system(click_setup, _is_elevate, _is_run_as_system);
-        return None;
-    }
     if args.is_empty() || crate::common::is_empty_uni_link(&args[0]) {
         #[cfg(target_os = "macos")]
         {
@@ -227,7 +168,9 @@ pub fn core_main() -> Option<CoreMainAction> {
             crate::platform::try_remove_temp_update_files();
             hbb_common::config::PeerConfig::preload_peers();
         }
-        std::thread::spawn(move || crate::start_server(false, no_server));
+        if crate::pemma::GUI_STARTS_SERVER {
+            std::thread::spawn(move || crate::start_server(false, no_server));
+        }
     } else {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         // Root CLI management commands must talk to the user `--server` main IPC.
@@ -326,13 +269,6 @@ pub fn core_main() -> Option<CoreMainAction> {
                     );
                 }
                 return None;
-            } else if args[0] == "--portable-service" {
-                crate::platform::elevate_or_run_as_system(
-                    click_setup,
-                    _is_elevate,
-                    _is_run_as_system,
-                );
-                return None;
             } else if args[0] == "--uninstall-amyuni-idd" {
                 #[cfg(windows)]
                 hbb_common::allow_err!(
@@ -385,10 +321,16 @@ pub fn core_main() -> Option<CoreMainAction> {
             return None;
         } else if args[0] == "--service" {
             log::info!("start --service");
+            if !crate::pemma::privileged_start_allowed() {
+                return None;
+            }
             crate::start_os_service();
             return None;
         } else if args[0] == "--server" {
             log::info!("start --server with user {}", crate::username());
+            if !crate::pemma::privileged_start_allowed() {
+                return None;
+            }
             #[cfg(target_os = "linux")]
             {
                 hbb_common::allow_err!(crate::platform::check_autostart_config());
@@ -783,6 +725,8 @@ fn import_config(path: &str) {
 /// this is for invoke new connection from dbus.
 /// If it returns [`None`], then the process will terminate, and flutter gui will not be started.
 /// If it returns [`Some`], then the process will continue, and flutter gui will be started.
+// Pemma Support: nothing calls this any more (no viewer window can be opened from a command line).
+#[allow(dead_code)]
 #[cfg(feature = "flutter")]
 fn core_main_invoke_new_connection(mut args: std::env::Args) -> Option<Vec<String>> {
     let mut authority = None;
@@ -929,13 +873,4 @@ fn parse_silent_install_args(args: &[String]) -> (Option<bool>, bool) {
     }
 
     (printer_override, debug)
-}
-
-/// Check if the executable is a Quick Support version.
-/// Note: This function must be kept in sync with `libs/portable/src/main.rs`.
-#[cfg(windows)]
-#[inline]
-fn is_quick_support_exe(exe: &str) -> bool {
-    let exe = exe.to_lowercase();
-    exe.contains("-qs-") || exe.contains("-qs.exe") || exe.contains("_qs.exe")
 }

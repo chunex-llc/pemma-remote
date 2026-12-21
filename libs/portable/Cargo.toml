@@ -1,8 +1,8 @@
 [package]
 name = "rustdesk-portable-packer"
-version = "1.5.5"
+version = "0.1.0"
 edition = "2021"
-description = "RustDesk Remote Desktop"
+description = "Pemma Support remote screen"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
@@ -12,9 +12,10 @@ build = "build.rs"
 brotli = "3.4"
 dirs = "5.0"
 md5 = "0.7"
-winapi = { version = "0.3", features = ["winbase", "libloaderapi"] }
+winapi = { version = "0.3", features = ["winbase", "libloaderapi", "wincon", "processenv", "handleapi", "processthreadsapi", "synchapi", "tlhelp32", "winnt", "minwindef"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+pemma-gate = { path = "../pemma-gate" }
 windows = { version = "0.61", features = [
     "Wdk",
     "Wdk_System",
@@ -27,10 +28,11 @@ windows = { version = "0.61", features = [
 native-windows-gui = {version = "1.0", default-features = false, features = ["animation-timer", "image-decoder"]}
 
 [package.metadata.winres]
-LegalCopyright = "Copyright © 2026 Purslane Tech Pte. Ltd. All rights reserved."
-ProductName = "RustDesk"
-OriginalFilename = "rustdesk.exe"
-FileDescription = "RustDesk Remote Desktop"
+CompanyName = "Chunex LLC"
+LegalCopyright = "Copyright © 2026 Chunex LLC. Based on RustDesk, Copyright © 2026 Purslane Tech Pte. Ltd. Licensed under the GNU Affero General Public License v3.0."
+ProductName = "Pemma Support"
+OriginalFilename = "pemma-support-remote.exe"
+FileDescription = "Pemma Support remote screen"
 #ProductVersion = ""
 
 [target.'cfg(target_os="windows")'.build-dependencies]

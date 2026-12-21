@@ -260,6 +260,10 @@ pub fn is_installed_daemon(prompt: bool) -> bool {
         }
         return true;
     }
+    // Pemma Support: asking for administrator rights to install the daemon is never done here.
+    if !crate::pemma::SELF_ELEVATION_ALLOWED {
+        return false;
+    }
 
     let Some(install_script) = PRIVILEGES_SCRIPTS_DIR.get_file("install.scpt") else {
         return false;
@@ -340,6 +344,9 @@ impl UpdateSource {
 }
 
 fn update_daemon_agent(agent_plist_file: String, update_source: UpdateSource) -> ResultType<()> {
+    if !crate::pemma::SELF_ELEVATION_ALLOWED {
+        return crate::pemma::refuse_elevation("macOS update of the daemon");
+    }
     let update_script_file = "update.scpt";
     let Some(update_script) = PRIVILEGES_SCRIPTS_DIR.get_file(update_script_file) else {
         bail!("Failed to find {}", update_script_file);
@@ -449,6 +456,10 @@ pub fn write_plists() -> ResultType<()> {
 
 pub fn uninstall_service(show_new_window: bool, sync: bool) -> bool {
     // to-do: do together with win/linux about refactory start/stop service
+    if !crate::pemma::SELF_ELEVATION_ALLOWED {
+        let _: ResultType<()> = crate::pemma::refuse_elevation("macOS uninstall of the daemon");
+        return false;
+    }
     if !is_installed_daemon(false) {
         return false;
     }
@@ -994,6 +1005,9 @@ fn update_me_from_app_dir(app_dir: String) -> ResultType<()> {
 }
 
 fn update_me_from_source(update_source: UpdateSource) -> ResultType<()> {
+    if !crate::pemma::SELF_ELEVATION_ALLOWED {
+        return crate::pemma::refuse_elevation("macOS self-update");
+    }
     let app_name = crate::get_app_name();
     validate_install_app_name(&app_name)?;
     let is_installed_daemon = is_installed_daemon(false);
@@ -2091,6 +2105,9 @@ pub fn check_super_user_permission() -> ResultType<bool> {
 }
 
 pub fn elevate(args: Vec<&str>, prompt: &str) -> ResultType<bool> {
+    if !crate::pemma::SELF_ELEVATION_ALLOWED {
+        return crate::pemma::refuse_elevation("macOS administrator prompt");
+    }
     let cmd = std::env::current_exe()?;
     match cmd.to_str() {
         Some(cmd) => {

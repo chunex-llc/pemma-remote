@@ -7078,7 +7078,7 @@ dependencies = [
 
 [[package]]
 name = "rustdesk"
-version = "1.5.5"
+version = "0.1.0"
 dependencies = [
  "android-wakelock",
  "android_logger",
@@ -7196,12 +7196,13 @@ dependencies = [
 
 [[package]]
 name = "rustdesk-portable-packer"
-version = "1.5.5"
+version = "0.1.0"
 dependencies = [
  "brotli",
  "dirs 5.0.1",
  "md5",
  "native-windows-gui",
+ "pemma-gate",
  "winapi 0.3.9",
  "windows 0.61.1",
  "winres",
