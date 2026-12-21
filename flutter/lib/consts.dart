@@ -747,3 +747,6 @@ extension WindowsTargetExt on int {
 }
 
 const kCheckSoftwareUpdateFinish = 'check_software_update_finish';
+
+/// Pemma Support: the host and its UI never connect to a RustDesk, API, update or audit server.
+const bool kNoOutsideNetwork = true;

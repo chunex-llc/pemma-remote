@@ -486,9 +486,8 @@ impl UI {
         remove_discovered(id);
     }
 
-    fn send_wol(&mut self, id: String) {
-        crate::lan::send_wol(id)
-    }
+    // Pemma Support: no Wake-on-LAN, nothing here talks to the network.
+    fn send_wol(&mut self, _id: String) {}
 
     fn new_remote(&mut self, id: String, remote_type: String, force_relay: bool) {
         new_remote(id, remote_type, force_relay)
@@ -566,11 +565,8 @@ impl UI {
         create_shortcut(_id)
     }
 
-    fn discover(&self) {
-        std::thread::spawn(move || {
-            allow_err!(crate::lan::discover());
-        });
-    }
+    // Pemma Support: no LAN discovery.
+    fn discover(&self) {}
 
     fn get_lan_peers(&self) -> String {
         // let peers = get_lan_peers()

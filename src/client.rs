@@ -466,6 +466,10 @@ impl Client {
             ));
         }
 
+        // Pemma Support: only direct (address) connections; no rendezvous server, relay or hole punching.
+        if crate::pemma::NO_OUTSIDE_NETWORK {
+            return crate::pemma::no_outside_network();
+        }
         let other_server = interface.get_lch().read().unwrap().other_server.clone();
         let (peer, other_server, key, token) = if let Some((a, b, c)) = other_server.as_ref() {
             (a.as_ref(), b.as_ref(), c.as_ref(), "")
@@ -5271,7 +5275,11 @@ pub async fn hc_connection(
     rendezvous_server: String,
     token: &str,
 ) -> Option<tokio::sync::mpsc::UnboundedSender<()>> {
-    if feedback == 0 || rendezvous_server.is_empty() || token.is_empty() {
+    if crate::pemma::NO_OUTSIDE_NETWORK
+        || feedback == 0
+        || rendezvous_server.is_empty()
+        || token.is_empty()
+    {
         return None;
     }
     let (tx, rx) = unbounded_channel::<()>();
@@ -5350,6 +5358,10 @@ pub mod peer_online {
     };
 
     pub async fn query_online_states<F: FnOnce(Vec<String>, Vec<String>)>(ids: Vec<String>, f: F) {
+        // Pemma Support: no online-status queries to a RustDesk server.
+        if crate::pemma::NO_OUTSIDE_NETWORK {
+            return;
+        }
         let test = false;
         if test {
             sleep(1.5).await;

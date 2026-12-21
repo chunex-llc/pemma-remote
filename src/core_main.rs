@@ -363,12 +363,6 @@ pub fn core_main() -> Option<CoreMainAction> {
                 return None;
             }
         }
-        #[cfg(target_os = "macos")]
-        {
-            if args[0] == "--update" {
-                return finish_macos_update(crate::manual_update::execute_macos_update(&args));
-            }
-        }
         if args[0] == "--remove" {
             if args.len() == 2 {
                 // sleep a while so that process of removed exe exit

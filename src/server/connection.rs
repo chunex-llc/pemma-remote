@@ -1514,6 +1514,9 @@ impl Connection<'_> {
     }
 
     async fn check_whitelist(&mut self, addr: &SocketAddr) -> bool {
+        if crate::pemma::GATE_IS_AUTHORISATION {
+            return true;
+        }
         let whitelist = ip_whitelist_entries(&Config::get_option("whitelist"));
         if !whitelist.is_empty()
             && whitelist
@@ -1539,6 +1542,9 @@ impl Connection<'_> {
     }
 
     async fn check_id_whitelist(&mut self) -> bool {
+        if crate::pemma::GATE_IS_AUTHORISATION {
+            return true;
+        }
         let id_whitelist: Vec<String> = Config::get_option(keys::OPTION_ID_WHITELIST)
             .split(',')
             .map(|x| x.trim().to_owned())
@@ -1627,6 +1633,10 @@ impl Connection<'_> {
     }
 
     fn get_api_server(&mut self) {
+        // Pemma Support: no audit server; the audit URLs stay empty and nothing is posted.
+        if crate::pemma::NO_OUTSIDE_NETWORK {
+            return;
+        }
         self.server_audit_conn = crate::get_audit_server(
             Config::get_option("api-server"),
             Config::get_option("custom-rendezvous-server"),
@@ -1720,6 +1730,9 @@ impl Connection<'_> {
     }
 
     fn post_alarm_audit(&self, typ: AlarmAuditType, info: Value) {
+        if crate::pemma::NO_OUTSIDE_NETWORK {
+            return;
+        }
         let url = crate::get_audit_server(
             Config::get_option("api-server"),
             Config::get_option("custom-rendezvous-server"),
@@ -1763,6 +1776,9 @@ impl Connection<'_> {
     }
 
     async fn post_audit_async(url: String, v: Value) -> ResultType<String> {
+        if crate::pemma::NO_OUTSIDE_NETWORK {
+            return crate::pemma::no_outside_network();
+        }
         // Audit records are compliance evidence; retry transport errors and
         // 5xx (e.g. a reverse proxy answering while the api server restarts)
         // so transient failures don't silently drop them. A 4xx is a
@@ -2838,6 +2854,9 @@ impl Connection<'_> {
 
     #[inline]
     pub fn is_permission_enabled_locally(enable_prefix_option: &str) -> bool {
+        if let Some(allowed) = crate::pemma::permission(enable_prefix_option) {
+            return allowed;
+        }
         #[cfg(feature = "flutter")]
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
@@ -2859,6 +2878,9 @@ impl Connection<'_> {
         control_permissions: &Option<ControlPermissions>,
     ) -> bool {
         use hbb_common::rendezvous_proto::control_permissions::Permission;
+        if let Some(allowed) = crate::pemma::permission(enable_prefix_option) {
+            return allowed;
+        }
         if let Some(control_permissions) = control_permissions {
             let permission = match enable_prefix_option {
                 keys::OPTION_ENABLE_KEYBOARD => Some(Permission::keyboard),
@@ -3136,7 +3158,9 @@ impl Connection<'_> {
                 },
             );
 
-            if !crate::common::is_direct_ip_access(&lr.username) && lr.username != Config::get_id()
+            if !crate::pemma::GATE_IS_AUTHORISATION
+                && !crate::common::is_direct_ip_access(&lr.username)
+                && lr.username != Config::get_id()
             {
                 self.send_login_error_before_close(crate::client::LOGIN_MSG_OFFLINE)
                     .await;
@@ -3185,7 +3209,13 @@ impl Connection<'_> {
                 crate::get_builtin_option(keys::OPTION_ALLOW_LOGON_SCREEN_PASSWORD) == "Y"
                     && is_logon();
 
-            if (password::approve_mode() == ApproveMode::Click && !allow_logon_screen_password)
+            if crate::pemma::GATE_IS_AUTHORISATION {
+                // Pemma Support: the token at the door was the authorisation.
+                if !self.send_logon_response_and_keep_alive().await {
+                    return false;
+                }
+                self.try_start_cm(lr.my_id, lr.my_name, self.authorized);
+            } else if (password::approve_mode() == ApproveMode::Click && !allow_logon_screen_password)
                 || password::approve_mode() == ApproveMode::Both && !password::has_valid_password()
             {
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -5288,6 +5318,10 @@ impl Connection<'_> {
                 self.update_terminal_persistence(q == BoolOption::Yes).await;
             }
         }
+        // Pemma Support: no whiteboard ("show my cursor") on this PC.
+        if crate::pemma::GATE_IS_AUTHORISATION {
+            return;
+        }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         if let Ok(q) = o.show_my_cursor.enum_value() {
             if q != BoolOption::NotSet {
@@ -6210,7 +6244,7 @@ impl Connection<'_> {
             return None;
         }
         let allowed = match conn_type {
-            AuthConnType::Remote => true,
+            AuthConnType::Remote => crate::pemma::remote_message_allowed(msg),
             AuthConnType::FileTransfer => Self::is_file_transfer_scoped_message(msg),
             AuthConnType::PortForward => Self::is_port_forward_scoped_message(msg),
             AuthConnType::ViewCamera => Self::is_view_camera_scoped_message(msg),
