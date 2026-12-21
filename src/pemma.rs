@@ -137,11 +137,15 @@ where
                 )
                 .await
             }),
-            Err(err) => log::error!("Pemma Support: cannot start the service listener: {}", err),
+            Err(err) => {
+                // No listener means no remote screen at all: stop, and let the system restart us.
+                log::error!("Pemma Support: cannot start the service listener: {}", err);
+                std::process::exit(1);
+            }
         });
     if let Err(err) = runtime {
         log::error!("Pemma Support: cannot start the service listener: {}", err);
-        return;
+        std::process::exit(1);
     }
     let launcher = std::thread::Builder::new()
         .name("pemma-host-launcher".to_owned())
@@ -182,6 +186,7 @@ where
         });
     if let Err(err) = launcher {
         log::error!("Pemma Support: cannot start the host launcher: {}", err);
+        std::process::exit(1);
     }
 }
 
@@ -204,10 +209,15 @@ fn has_exited(child: &std::process::Child) -> bool {
         return true;
     }
     #[cfg(target_os = "linux")]
-    let pid = unsafe { info.si_pid() };
+    let (pid, code) = unsafe { (info.si_pid(), info.si_code) };
     #[cfg(not(target_os = "linux"))]
-    let pid = info.si_pid;
-    pid != 0
+    let (pid, code) = (info.si_pid, info.si_code);
+    // Only a child that is gone counts. `waitid` can also return for one that stopped or
+    // continued (Darwin), and that one is still running. Same values on Linux and Darwin.
+    const CLD_EXITED: i32 = 1;
+    const CLD_KILLED: i32 = 2;
+    const CLD_DUMPED: i32 = 3;
+    pid != 0 && matches!(code, CLD_EXITED | CLD_KILLED | CLD_DUMPED)
 }
 
 #[cfg(unix)]
