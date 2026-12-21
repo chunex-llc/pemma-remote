@@ -553,6 +553,12 @@ mod windows_owner {
         path
     }
 
+    /// The access list as icacls prints it, for a failure message.
+    fn dump(path: &Path) -> String {
+        let out = Command::new("icacls").arg(path).output().expect("icacls");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
     fn folder_dacl(path: &Path) -> Result<(), Why> {
         let dir = open_folder(path).unwrap();
         dacl_of_handle_is_safe(dir.as_raw_handle() as _, Kind::Folder)
@@ -576,8 +582,8 @@ mod windows_owner {
     fn a_properly_protected_folder_and_file_are_accepted() {
         let dir = protected_folder();
         let file = protected_file(dir.path());
-        assert_eq!(folder_dacl(dir.path()), Ok(()));
-        assert_eq!(file_dacl(&file), Ok(()));
+        assert_eq!(folder_dacl(dir.path()), Ok(()), "{}", dump(dir.path()));
+        assert_eq!(file_dacl(&file), Ok(()), "{}", dump(&file));
     }
 
     #[test]
@@ -586,7 +592,7 @@ mod windows_owner {
         for right in ["WD", "AD", "DC", "D", "WDAC", "WO", "GW", "GA"] {
             let dir = protected_folder();
             icacls(&[&s(dir.path()), "/grant", &format!("{USERS}:({right})")]);
-            assert_eq!(folder_dacl(dir.path()), Err(Why::WritableBy), "{}", right);
+            assert!(matches!(folder_dacl(dir.path()), Err(Why::WritableBy(..))), "{}", right);
         }
     }
 
@@ -595,7 +601,7 @@ mod windows_owner {
         let dir = protected_folder();
         // Users may create files in what is made inside later, but not in this folder.
         icacls(&[&s(dir.path()), "/grant", &format!("{USERS}:(OI)(CI)(IO)(WD)")]);
-        assert_eq!(folder_dacl(dir.path()), Ok(()));
+        assert_eq!(folder_dacl(dir.path()), Ok(()), "{}", dump(dir.path()));
     }
 
     #[test]
@@ -606,7 +612,7 @@ mod windows_owner {
             let dir = protected_folder();
             let file = protected_file(dir.path());
             icacls(&[&s(&file), "/grant", &format!("{USERS}:({right})")]);
-            assert_eq!(file_dacl(&file), Err(Why::WritableBy), "{}", right);
+            assert!(matches!(file_dacl(&file), Err(Why::WritableBy(..))), "{}", right);
         }
     }
 

@@ -154,6 +154,7 @@ pub(crate) mod win {
     struct AllowedAce {
         header: AceHeader,
         mask: u32,
+        // The SID follows, from offset 8.
         sid_start: u32,
     }
 
@@ -170,7 +171,8 @@ pub(crate) mod win {
         CannotRead,
         NullDacl,
         UnknownAce,
-        WritableBy,
+        /// An allow entry (its mask and flags) for an account that is not SYSTEM or Administrators.
+        WritableBy(u32, u8),
     }
 
     impl Why {
@@ -180,7 +182,7 @@ pub(crate) mod win {
                 Why::CannotRead => "cannot read the file's owner and permissions",
                 Why::NullDacl => "the file has no access list",
                 Why::UnknownAce => "the file's access list has an entry this check does not know",
-                Why::WritableBy => "the file can be written by an account other than SYSTEM or Administrators",
+                Why::WritableBy(..) => "the file can be written by an account other than SYSTEM or Administrators",
             }
         }
 
@@ -190,7 +192,7 @@ pub(crate) mod win {
                 Why::CannotRead => "cannot read the folder's owner and permissions",
                 Why::NullDacl => "the folder has no access list",
                 Why::UnknownAce => "the folder's access list has an entry this check does not know",
-                Why::WritableBy => "the folder can be changed by an account other than SYSTEM or Administrators",
+                Why::WritableBy(..) => "the folder can be changed by an account other than SYSTEM or Administrators",
             }
         }
     }
@@ -367,9 +369,10 @@ pub(crate) mod win {
             if allowed.mask & dangerous == 0 {
                 continue;
             }
-            let sid = &allowed.sid_start as *const u32 as PSID;
+            // The SID starts at `sid_start`, 8 bytes in; derive the pointer from the whole ACE.
+            let sid = unsafe { (ace as *const u8).add(8) } as PSID;
             if !is_trusted_sid(sid) {
-                return Err(Why::WritableBy);
+                return Err(Why::WritableBy(allowed.mask, header.ace_flags));
             }
         }
         Ok(())
