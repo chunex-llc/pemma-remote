@@ -1503,6 +1503,14 @@ pub fn check_update_broker_process() -> ResultType<()> {
 }
 
 fn get_install_info_with_subkey(subkey: String) -> (String, String, String, String) {
+    // Pemma Support: the program runs from the folder it unpacked into; that is its install.
+    if let Some((dir, exe)) = crate::pemma::installed_location() {
+        let start_menu = format!(
+            "%ProgramData%\\Microsoft\\Windows\\Start Menu\\Programs\\{}",
+            crate::get_app_name()
+        );
+        return (subkey, dir, start_menu, exe);
+    }
     let mut path = get_reg_of(&subkey, "InstallLocation");
     if path.is_empty() {
         path = get_default_install_path();
@@ -4114,7 +4122,8 @@ pub fn handle_service_control() -> Option<std::process::ExitCode> {
         std::process::ExitCode::SUCCESS
     } else {
         eprintln!(
-            "RustDesk service control failed: {}",
+            "{} service control failed: {}",
+            crate::get_app_name(),
             std::io::Error::from_raw_os_error(error as i32)
         );
         std::process::ExitCode::FAILURE
@@ -4294,7 +4303,7 @@ pub fn message_box(text: &str) {
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect::<Vec<u16>>();
-    let caption = "RustDesk Output"
+    let caption = format!("{} Output", crate::get_app_name())
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect::<Vec<u16>>();
@@ -4450,7 +4459,11 @@ pub fn is_x64() -> bool {
 pub fn try_kill_rustdesk_main_window_process() -> ResultType<()> {
     // Kill rustdesk.exe without extra arg, should only be called by --server
     // We can find the exact process which occupies the ipc, see more from https://github.com/winsiderss/systeminformer
-    let app_name = crate::get_app_name().to_lowercase();
+    // The program's own file name, not the product name: they differ.
+    let app_name = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().to_lowercase()))
+        .unwrap_or_else(|| crate::get_app_name().to_lowercase());
     log::info!("try kill main window process");
     use hbb_common::sysinfo::System;
     let mut sys = System::new();

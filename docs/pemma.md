@@ -224,12 +224,103 @@ URL is dropped, so the connection window never fetches one.
 
 ## The connection manager's pipe
 
-Before the host uses the connection manager's pipe (`\\.\pipe\RustDesk\query_cm`) it asks who serves it
+Before the host uses the connection manager's pipe (`\\.\pipe\Pemma Support\query_cm`) it asks who serves it
 (`GetNamedPipeServerProcessId`): the process must run as SYSTEM or as the user logged on to the session
 the **host process itself runs in** (a token SID comparison against that session's user), and must be
 this program's image. A pipe served by any other account or program is treated as no connection manager
 at all: nothing is sent to it and nothing it says is read. On macOS the connection manager's socket must
 be served by uid 0 or the console user (`getpeereid`) before it is used.
+
+## What a salon sees
+
+Everything a salon sees says **Pemma Support**: the product name is set once, in `pemma::brand`
+(RustDesk's "custom client" name, applied wherever the program starts), so window titles, the tray,
+notifications, the service name, and the folders the program chooses (its config and log folders are
+named `Pemma Support`) all use it. Windows file properties say ProductName "Pemma Support", CompanyName
+"Chunex LLC"; the macOS bundle is `Pemma Support.app`, identifier `com.pemma.support.remote`. The icons
+are the Pemma app icon (`res/pemma/make-icons.py` makes every size from `res/pemma/icon-only.png`). The
+internal names (crates, modules, IPC names other than the connection manager's, protocol strings) are
+unchanged, to keep the diff against upstream small. The connection manager's pipe name follows the
+product name, `\\.\pipe\Pemma Support\query_cm`.
+
+- **The small window.** Opening the program, from the Start menu or the tray, shows one small window:
+  "Pemma Support", one sentence saying Pemma staff can connect to help when the salon asks, the version
+  and an About link. It starts no service, takes no connection and has no settings, ID, password,
+  address book, account or server configuration, and no field to connect to another desktop.
+- **The tray.** The tray icon's menu has "Open Pemma Support" and "About". There is no way to stop the
+  service from it.
+- **The banner.** While a session is open, an always-on-top banner on the PC's desktop says "Pemma
+  Support is connected" with the elapsed time and a **Disconnect** button that ends the session (a salon
+  can always stop being watched). It has nothing else: no name, no permissions, no chat. It cannot be
+  closed or minimised without ending the session (the close and minimise events are ignored, and it
+  re-asserts "always on top" every second), and no setting hides it. It is the host's connection window,
+  so it appears when the first connection of a session is authorised and goes when the last one ends.
+  **What the host does today if the banner cannot be shown or dies** (unchanged in this slice): when a
+  connection is authorised the host starts the connection window (`--cm`) and connects to its pipe. On
+  Windows, if it cannot start or reach it (outside the login screen), the host sends itself a connection
+  manager error and **closes the session** (`CmErr` then `on_close`, `src/server/connection.rs`); an
+  error on the pipe later in the session does the same. Two cases leave the session running with no
+  banner: at the Windows login screen (there is no user desktop to show it on, and the host does not
+  raise that error), and when the failure is that `explorer.exe` is not running; and a *clean* close of
+  the window's end of the pipe is not treated as an error and the session continues. The next slice should
+  decide whether those cases must end the session instead.
+- **About.** "Pemma Support remote screen", the version, "Based on RustDesk, Copyright © 2026 Purslane
+  Tech Pte. Ltd. Licensed under the GNU Affero General Public License v3.0." (upstream's own copyright
+  line), a link to the source (`https://github.com/chunex-llc/pemma-remote`) and to the licence text
+  (`LICENCE` in the repository). `LICENCE` and upstream's notices are unchanged.
+
+## One file per platform
+
+The release is one self-contained program per OS and CPU: the updater allows at most 16 files per
+release and checks a signature on each, so there are no loose DLLs or asset folders.
+
+- **Windows (x64 and ARM64): `pemma-support-remote.exe`.** A small packer (`libs/portable`) with the
+  whole Flutter application compressed inside. `pemma-support-remote.exe --version` prints
+  `MAJOR.MINOR.PATCH` (the version in the root `Cargo.toml`) and exits without unpacking or showing
+  anything.
+  - **A user running it** gets the small window; it unpacks into the user's own
+    `%LOCALAPPDATA%\pemma-support-remote` and starts nothing privileged.
+  - **Privileged runs** (the LocalSystem service, and the two install commands below) unpack **only** into
+    `%ProgramData%\PemmaSupportRemote\<version>-<build>`, created with a protected DACL (SYSTEM and
+    Administrators full control, everyone else read and run, nothing inherited, owned by Administrators or
+    SYSTEM). An existing folder is checked, never adopted. After unpacking, **every file** in it is
+    checked with the same owner and DACL rule as `session.json`'s folders (owner SYSTEM or
+    Administrators, no other account may write, one link). Anything that fails is refused and nothing
+    runs from there. The unpacked program (`--service`, `--server`) checks the folder it runs from again
+    on every start and exits if it fails.
+- **macOS (Apple silicon): `pemma-support-remote-macos-arm64.zip`**, the `Pemma Support.app` bundle
+  (`ditto`, which keeps its links).
+
+### The command lines an installer uses (Windows, run elevated)
+
+| Purpose | Command |
+|---|---|
+| Install and start the service | `pemma-support-remote.exe --install-service` |
+| Stop and remove it | `pemma-support-remote.exe --uninstall-service` |
+| Version | `pemma-support-remote.exe --version` |
+
+`--install-service` unpacks into `%ProgramData%\PemmaSupportRemote\<version>-<build>\`, then creates the
+service **`Pemma Support`** (display name "Pemma Support") with `sc.exe`: `binPath=
+"\"%ProgramData%\PemmaSupportRemote\<version>-<build>\pemma-support-remote.exe\" --service" start= auto
+obj= LocalSystem`, restart on failure after 5 s, and starts it. If the service already exists it is
+stopped, pointed at the new folder and started; the folders of other builds are removed.
+`--uninstall-service` stops the service, deletes it and deletes `%ProgramData%\PemmaSupportRemote`. Both
+exit 1 with a message on failure. (An installer that runs these as one step among its own is the next
+slice; this one writes none.)
+
+Where files end up: the unpacked application in `%ProgramData%\PemmaSupportRemote\<version>-<build>\`;
+state and logs under the SYSTEM profile's `Pemma Support` folder; `session.json` in
+`%ProgramData%\PemmaSupportUpdate\remote\` (the updater's, not this program's).
+
+## No network
+
+The host makes no connection of its own. Removed from the source: the rendezvous mediator (ID server
+registration, hole punching, relay, LAN listener), LAN discovery and Wake-on-LAN, the heartbeat to the
+API server, the account and OpenID sign-in, recording upload, the update downloader and updater. Kept in
+the source because FFI signatures or platform code still refer to them, and shut by a check of
+`pemma::NO_OUTSIDE_NETWORK` that returns an error first: the HTTP functions of `src/common.rs`
+(`post_request_`, `get_http_response_async`, `tcp_proxy_request`, `do_check_software_update`), the NAT and
+IPv6/STUN tests, the audit posts, the Telegram 2FA message, and every Dart HTTP call (`HttpService`).
 
 ## Cut points in upstream files
 

@@ -12,6 +12,57 @@ use hbb_common::{allow_err, log};
 
 use crate::server::{create_tcp_connection, new as new_server, ConnectionMeta, ServerPtr};
 
+/// What a salon sees: every place the program names itself uses this.
+pub const PRODUCT_NAME: &str = "Pemma Support";
+
+/// Names the product, once, before anything reads the name: the window titles, the tray, the
+/// notifications, the service and the folders the program chooses (its config and log folders are
+/// named after it). RustDesk's own "custom client" mechanism is how a rebranded build does this.
+pub fn brand() {
+    if let Ok(mut name) = hbb_common::config::APP_NAME.write() {
+        *name = PRODUCT_NAME.to_owned();
+    }
+}
+
+/// A salon's copy never starts a server of its own from the small window, never elevates itself
+/// and never starts quick support.
+pub const GUI_STARTS_SERVER: bool = false;
+
+/// Whether a privileged process (the service, the per-session host) may run from where this
+/// program is. On Windows the program runs from a folder it unpacked into, and that folder must be
+/// one only SYSTEM and Administrators can change; anything else is refused. Elsewhere there is no
+/// unpack folder.
+pub fn privileged_start_allowed() -> bool {
+    #[cfg(windows)]
+    {
+        let Ok(exe) = std::env::current_exe() else {
+            log::error!("Pemma Support: cannot tell where this program is running from");
+            return false;
+        };
+        let Some(dir) = exe.parent() else { return false };
+        let checked = pemma_gate::install::check_install_folder(dir)
+            .and_then(|_| pemma_gate::install::check_install_file(&exe));
+        if let Err(why) = checked {
+            log::error!("Pemma Support: refusing to run privileged from here: {}", why);
+            return false;
+        }
+    }
+    true
+}
+
+/// The folder and program this process runs from, if that is the unpack folder of an installed
+/// service (so the rest of the program knows it is "installed").
+#[cfg(windows)]
+pub fn installed_location() -> Option<(String, String)> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    if pemma_gate::install::is_in_install_root(dir) {
+        Some((dir.to_string_lossy().into_owned(), exe.to_string_lossy().into_owned()))
+    } else {
+        None
+    }
+}
+
 /// Runs the host (the per-session `--server` process): it listens for nothing. The long-lived
 /// privileged service owns the one listener and the token gate, and hands each admitted
 /// connection to this process, the host it launched; this side takes the socket and carries on

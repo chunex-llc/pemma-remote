@@ -8,6 +8,7 @@ use std::{
 use bin_reader::{normalize_path, BinaryReader};
 
 pub mod bin_reader;
+mod pemma;
 #[cfg(windows)]
 mod ui;
 
@@ -65,7 +66,7 @@ fn is_timestamp_matches(dir: &Path, ts: &mut u64) -> bool {
     false
 }
 
-fn write_meta(dir: &Path, ts: u64, package_paths: &[String]) {
+pub(crate) fn write_meta(dir: &Path, ts: u64, package_paths: &[String]) {
     let meta_file = dir.join(APP_METADATA_CONFIG);
     let mut content = format!("{}{}\n", META_LINE_PREFIX_TIMESTAMP, ts);
     for path in package_paths {
@@ -283,6 +284,11 @@ fn main() -> Result<(), String> {
         }
         i += 1;
     }
+    // Before anything is unpacked or shown.
+    if pemma::wants_version(&args) {
+        pemma::print_version();
+        return Ok(());
+    }
     let click_setup = args.is_empty() && arg_exe.to_lowercase().ends_with("install.exe");
     #[cfg(windows)]
     let quick_support = args.is_empty() && win::is_quick_support_exe(&arg_exe);
@@ -298,6 +304,10 @@ fn main() -> Result<(), String> {
 
     let mut ui = false;
     let reader = BinaryReader::new()?;
+    #[cfg(windows)]
+    if pemma::is_privileged_run(&args) {
+        return privileged_run(reader, args);
+    }
     if let Some(exe) = setup(
         reader,
         None,
@@ -315,13 +325,51 @@ fn main() -> Result<(), String> {
     Ok(())
 }
 
+/// The privileged runs: the LocalSystem service's program, and the installer's commands. They
+/// unpack only into a folder SYSTEM and Administrators alone can write, and refuse any other.
+#[cfg(windows)]
+fn privileged_run(reader: BinaryReader, args: Vec<String>) -> Result<(), String> {
+    let mut ts = 0;
+    let _ = is_timestamp_matches(Path::new(""), &mut ts);
+    let name = pemma::folder_name(ts);
+    let fail = |why: String| -> Result<(), String> {
+        pemma::out(&format!("Pemma Support: {}", why));
+        std::process::exit(1);
+    };
+    if args.first().map(String::as_str) == Some("--uninstall-service") {
+        return match pemma::uninstall_service() {
+            Ok(()) => {
+                pemma::out("Pemma Support: service and files removed");
+                Ok(())
+            }
+            Err(why) => fail(why),
+        };
+    }
+    let dir = match pemma::unpack_protected(&reader, &name, ts) {
+        Ok(dir) => dir,
+        Err(why) => return fail(format!("refusing to run: {}", why)),
+    };
+    let exe = dir.join(&reader.exe);
+    if args.first().map(String::as_str) == Some("--install-service") {
+        if let Err(why) = pemma::install_service(&exe) {
+            return fail(why);
+        }
+        pemma::remove_other_builds(&dir);
+        pemma::out(&format!("Pemma Support: service installed and started from {}", dir.display()));
+        return Ok(());
+    }
+    // Run as LocalSystem (the service's own copy): the same program, from the protected folder.
+    execute(exe, args, false);
+    Ok(())
+}
+
 #[cfg(windows)]
 mod win {
     use std::{fs, os::windows::process::CommandExt, path::Path, process::Command};
 
     // Used for privacy mode(magnifier impl).
     pub const RUNTIME_BROKER_EXE: &'static str = "C:\\Windows\\System32\\RuntimeBroker.exe";
-    pub const WIN_TOPMOST_INJECTED_PROCESS_EXE: &'static str = "RuntimeBroker_rustdesk.exe";
+    pub const WIN_TOPMOST_INJECTED_PROCESS_EXE: &'static str = "RuntimeBroker_pemma.exe";
 
     pub(super) fn schedule_verified_update_cleanup() -> std::io::Result<()> {
         use windows::{
@@ -364,7 +412,7 @@ mod win {
             }
         }
         let _allow_err = Command::new("taskkill")
-            .args(&["/F", "/IM", "RuntimeBroker_rustdesk.exe"])
+            .args(&["/F", "/IM", "RuntimeBroker_pemma.exe"])
             .creation_flags(winapi::um::winbase::CREATE_NO_WINDOW)
             .output();
         let _allow_err = std::fs::copy(src, &format!("{}\\{}", dir.to_string_lossy(), tgt));

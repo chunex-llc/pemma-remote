@@ -105,6 +105,10 @@ pub fn core_main() -> Option<CoreMainAction> {
         }
         i += 1;
     }
+    // Pemma Support: a salon's copy never elevates itself, never starts quick support.
+    _is_elevate = false;
+    _is_run_as_system = false;
+    _is_quick_support = false;
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     if args.is_empty() {
         #[cfg(target_os = "linux")]
@@ -227,7 +231,9 @@ pub fn core_main() -> Option<CoreMainAction> {
             crate::platform::try_remove_temp_update_files();
             hbb_common::config::PeerConfig::preload_peers();
         }
-        std::thread::spawn(move || crate::start_server(false, no_server));
+        if crate::pemma::GUI_STARTS_SERVER {
+            std::thread::spawn(move || crate::start_server(false, no_server));
+        }
     } else {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         // Root CLI management commands must talk to the user `--server` main IPC.
@@ -385,10 +391,16 @@ pub fn core_main() -> Option<CoreMainAction> {
             return None;
         } else if args[0] == "--service" {
             log::info!("start --service");
+            if !crate::pemma::privileged_start_allowed() {
+                return None;
+            }
             crate::start_os_service();
             return None;
         } else if args[0] == "--server" {
             log::info!("start --server with user {}", crate::username());
+            if !crate::pemma::privileged_start_allowed() {
+                return None;
+            }
             #[cfg(target_os = "linux")]
             {
                 hbb_common::allow_err!(crate::platform::check_autostart_config());

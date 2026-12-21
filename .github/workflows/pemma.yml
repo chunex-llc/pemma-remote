@@ -55,6 +55,19 @@ jobs:
         with:
           toolchain: ${{ env.RUST_VERSION }}
 
+      - name: The product version is in one place
+        # The root Cargo.toml is the source: the Flutter app (pubspec) and the single-file program
+        # (read by its build.rs) must agree with it.
+        run: |
+          python3 - <<'EOF'
+          import re, sys
+          cargo = re.search(r'^version = "([^"]+)"', open("Cargo.toml").read(), re.M).group(1)
+          pub = re.search(r'^version: ([0-9.]+)\+', open("flutter/pubspec.yaml").read(), re.M).group(1)
+          if cargo != pub:
+              sys.exit(f"Cargo.toml says {cargo}, flutter/pubspec.yaml says {pub}")
+          print("version", cargo)
+          EOF
+
       - name: Test the token gate
         run: cargo test --locked -p pemma-gate
 
@@ -361,7 +374,6 @@ jobs:
       - name: Build the host
         run: |
           python3 .\build.py --portable --flutter --skip-portable-pack --hwcodec ${{ matrix.job.build-args }}
-          mv ./flutter/build/windows/${{ matrix.job.flutter-arch }}/runner/Release ./pemma-host
 
       - name: Run the Rust tests
         # x64 only: the tests are the same code on arm64, and that runner is the slow one.
@@ -376,13 +388,88 @@ jobs:
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: topmostwindow-${{ matrix.job.topmost }}
-          path: ./pemma-host
+          path: ./flutter/build/windows/${{ matrix.job.flutter-arch }}/runner/Release
 
-      - name: Upload unsigned host
+      - name: Pack everything into one file
+        # The updater allows at most 16 files per release and checks a signature on each, so the
+        # program is one file: the Flutter application is compressed into it and unpacked on run.
+        shell: bash
+        run: |
+          RELEASE="../../flutter/build/windows/${{ matrix.job.flutter-arch }}/runner/Release"
+          pushd libs/portable
+          pip3 install -r requirements.txt
+          python3 ./generate.py -f "$RELEASE/" -o . -e "$RELEASE/pemma-support-remote.exe"
+          popd
+          mkdir -p pemma-support-remote
+          mv ./target/release/rustdesk-portable-packer.exe ./pemma-support-remote/pemma-support-remote.exe
+          ls -l pemma-support-remote
+
+      - name: Check the single file (version, properties, nothing unpacked)
+        shell: pwsh
+        run: |
+          $exe = (Resolve-Path ./pemma-support-remote/pemma-support-remote.exe).Path
+          $expected = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          $out = (& $exe --version | Out-String).Trim()
+          Write-Host "--version printed: '$out' (expected '$expected')"
+          if ($out -ne $expected) { throw "version output '$out', expected '$expected'" }
+          if ($out -notmatch '^\d+\.\d+\.\d+$') { throw "version is not MAJOR.MINOR.PATCH: '$out'" }
+          # Printing the version unpacks nothing and shows nothing.
+          if (Test-Path "$env:LOCALAPPDATA\pemma-support-remote") { throw "--version unpacked files" }
+          if (Test-Path "$env:ProgramData\PemmaSupportRemote") { throw "--version unpacked files for the service" }
+          $info = (Get-Item $exe).VersionInfo
+          Write-Host "ProductName=$($info.ProductName) CompanyName=$($info.CompanyName) FileDescription=$($info.FileDescription) FileVersion=$($info.FileVersion)"
+          if ($info.ProductName -ne 'Pemma Support') { throw "ProductName is '$($info.ProductName)'" }
+          if ($info.CompanyName -ne 'Chunex LLC') { throw "CompanyName is '$($info.CompanyName)'" }
+          Get-Item $exe | Select-Object Name, Length
+
+      - name: Run it as the service (install, listen, check the folder, remove)
+        # A real run on a real Windows machine: install the service as LocalSystem from the one
+        # file, see that it listens on 127.0.0.1:21118 and that what it unpacked is protected, then
+        # remove it. The runners are administrators.
+        shell: pwsh
+        run: |
+          $exe = (Resolve-Path ./pemma-support-remote/pemma-support-remote.exe).Path
+          & $exe --install-service | Out-String | Write-Host
+          Start-Sleep -Seconds 5
+          sc.exe query "Pemma Support" | Out-String | Write-Host
+          $svc = Get-CimInstance Win32_Service -Filter "Name='Pemma Support'"
+          Write-Host "service: StartName=$($svc.StartName) State=$($svc.State) Path=$($svc.PathName)"
+          if ($svc.StartName -ne 'LocalSystem') { throw "service runs as $($svc.StartName)" }
+          $dirs = Get-ChildItem "$env:ProgramData\PemmaSupportRemote" -Directory
+          if ($dirs.Count -ne 1) { throw "expected one unpacked folder, found $($dirs.Count)" }
+          icacls $dirs[0].FullName | Out-String | Write-Host
+          icacls "$env:ProgramData\PemmaSupportRemote" | Out-String | Write-Host
+          # Only SYSTEM and Administrators may change it: no other account has write, modify, full.
+          $acl = icacls $dirs[0].FullName | Out-String
+          if ($acl -match 'BUILTIN\\Users:.*\((F|M|W|WD|AD|DC)\)') { throw "Users can write the unpacked folder:`n$acl" }
+          # The service listens on the loopback address, and only there.
+          $deadline = (Get-Date).AddSeconds(60); $listening = $null
+          while ((Get-Date) -lt $deadline -and -not $listening) {
+            $listening = Get-NetTCPConnection -LocalPort 21118 -State Listen -ErrorAction SilentlyContinue
+            if (-not $listening) { Start-Sleep -Seconds 2 }
+          }
+          if (-not $listening) { Get-Content "C:\Windows\System32\config\systemprofile\AppData\Roaming\Pemma Support\log\*" -ErrorAction SilentlyContinue | Select-Object -Last 40 | Write-Host; throw "nothing listens on 21118" }
+          $listening | Format-Table LocalAddress, LocalPort, OwningProcess | Out-String | Write-Host
+          if ($listening.LocalAddress -ne '127.0.0.1') { throw "listening on $($listening.LocalAddress)" }
+          $owner = Get-Process -Id $listening[0].OwningProcess
+          Write-Host "listener process: $($owner.ProcessName) $($owner.Path)"
+          # Where the strings a salon could see are: RustDesk in the files it was unpacked from.
+          $files = Get-ChildItem $dirs[0].FullName -Recurse -File | Where-Object { $_.Extension -in '.exe','.dll','' -or $_.FullName -like '*flutter_assets*' }
+          foreach ($f in ($files | Where-Object { $_.Length -lt 60MB })) {
+            $bytes = [System.IO.File]::ReadAllBytes($f.FullName)
+            $ascii = [System.Text.Encoding]::ASCII.GetString($bytes); $wide = [System.Text.Encoding]::Unicode.GetString($bytes)
+            $n = ([regex]::Matches($ascii, 'RustDesk')).Count + ([regex]::Matches($wide, 'RustDesk')).Count
+            if ($n -gt 0) { Write-Host ("RustDesk x{0,5}  {1}" -f $n, $f.FullName.Substring($dirs[0].FullName.Length)) }
+          }
+          & $exe --uninstall-service | Out-String | Write-Host
+          if (Test-Path "$env:ProgramData\PemmaSupportRemote") { throw "files were left behind" }
+          if (Get-Service -Name "Pemma Support" -ErrorAction SilentlyContinue) { throw "the service is still registered" }
+
+      - name: Upload the unsigned program
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: pemma-host-windows-${{ matrix.job.flutter-arch }}
-          path: pemma-host
+          name: pemma-support-remote-windows-${{ matrix.job.flutter-arch }}
+          path: pemma-support-remote/pemma-support-remote.exe
           if-no-files-found: error
 
   build-macos:
@@ -499,13 +586,29 @@ jobs:
           cargo test --locked --release --lib --features "$FEATURES"
           cargo test --locked --release -p pemma-gate
 
+      - name: Check the bundle
+        run: |
+          APP="./flutter/build/macos/Build/Products/Release/Pemma Support.app"
+          test -d "$APP"
+          plutil -p "$APP/Contents/Info.plist" | grep -E "CFBundle(Identifier|Name|ShortVersionString)|NSHumanReadableCopyright"
+          [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist")" = "com.pemma.support.remote" ]
+          EXPECTED=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")" = "$EXPECTED" ]
+          ls "$APP/Contents/MacOS"
+          echo "RustDesk in the bundle's visible strings:"
+          grep -rIl "RustDesk" "$APP/Contents/Info.plist" "$APP/Contents/Resources" 2>/dev/null | head || true
+
+      - name: Run the Dart tests
+        working-directory: flutter
+        run: flutter test --timeout 60s test/pemma_test.dart
+
       - name: Archive the unsigned app
         # ditto keeps the bundle's links, which upload-artifact would not.
-        run: ditto -c -k --sequesterRsrc --keepParent ./flutter/build/macos/Build/Products/Release/RustDesk.app pemma-host-macos-arm64.zip
+        run: ditto -c -k --sequesterRsrc --keepParent "./flutter/build/macos/Build/Products/Release/Pemma Support.app" pemma-support-remote-macos-arm64.zip
 
-      - name: Upload unsigned host
+      - name: Upload the unsigned app
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: pemma-host-macos-arm64
-          path: pemma-host-macos-arm64.zip
+          name: pemma-support-remote-macos-arm64
+          path: pemma-support-remote-macos-arm64.zip
           if-no-files-found: error

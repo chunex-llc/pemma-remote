@@ -2533,6 +2533,9 @@ pub fn rustdesk_interval(i: Interval) -> ThrottledInterval {
 }
 
 pub fn load_custom_client() {
+    // Pemma Support: every entry point (the program, the service, the library the Flutter runner
+    // loads) comes through here first, so this is where the product is named.
+    crate::pemma::brand();
     #[cfg(debug_assertions)]
     if let Ok(data) = std::fs::read_to_string("./custom.txt") {
         read_custom_client(data.trim());

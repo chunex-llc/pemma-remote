@@ -64,22 +64,12 @@ fn make_tray() -> hbb_common::ResultType<()> {
     let mut event_loop = EventLoopBuilder::new().build();
 
     let tray_menu = Menu::new();
-    let hide_stop_service = crate::ui_interface::get_builtin_option(
-        keys::OPTION_HIDE_STOP_SERVICE,
-    ) == "Y";
-    // The tray icon is only shown when the service is running, so we don't need to check
-    // the `stop-service` option here.
-    let quit_i = if !hide_stop_service {
-        Some(MenuItem::new(translate("Stop service".to_owned()), true, None))
-    } else {
-        None
-    };
-    let open_i = MenuItem::new(translate("Open".to_owned()), true, None);
-    if let Some(quit_i) = &quit_i {
-        tray_menu.append_items(&[&open_i, quit_i]).ok();
-    } else {
-        tray_menu.append_items(&[&open_i]).ok();
-    }
+    // Pemma Support: nothing to operate. The menu opens the small window and the About screen;
+    // there is no way to stop the service from here.
+    let quit_i: Option<MenuItem> = None;
+    let open_i = MenuItem::new(format!("Open {}", crate::get_app_name()), true, None);
+    let about_i = MenuItem::new("About".to_owned(), true, None);
+    tray_menu.append_items(&[&open_i, &about_i]).ok();
     let tooltip = |count: usize| {
         if count == 0 {
             format!(
@@ -129,6 +119,11 @@ fn make_tray() -> hbb_common::ResultType<()> {
         }
     };
 
+    // The About screen is the same small window, opened on its About page.
+    let about_func = move || {
+        crate::run_me(vec!["--about"]).ok();
+    };
+
     #[cfg(windows)]
     std::thread::spawn(move || {
         start_query_session_count(ipc_sender.clone());
@@ -160,7 +155,7 @@ fn make_tray() -> hbb_common::ResultType<()> {
                 .with_icon(icon.clone());
             #[cfg(target_os = "macos")]
             {
-                builder = builder.with_icon_as_template(true);
+                builder = builder.with_icon_as_template(false);
             }
             #[cfg(target_os = "windows")]
             {
@@ -218,9 +213,13 @@ fn make_tray() -> hbb_common::ResultType<()> {
                         .map(|t| t.set_visible(true));
                 } else if event.id == open_i.id() {
                     open_func();
+                } else if event.id == about_i.id() {
+                    about_func();
                 }
             } else if event.id == open_i.id() {
                 open_func();
+            } else if event.id == about_i.id() {
+                about_func();
             }
         }
 
