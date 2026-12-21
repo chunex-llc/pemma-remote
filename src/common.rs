@@ -702,8 +702,8 @@ impl Drop for CheckTestNatType {
 }
 
 pub fn test_nat_type() {
-    test_ipv6_sync();
-    use std::sync::atomic::{AtomicBool, Ordering};
+    // Pemma Support: no NAT test, no connection to a rendezvous server.
+    #[cfg(any())]
     std::thread::spawn(move || {
         static IS_RUNNING: AtomicBool = AtomicBool::new(false);
         if IS_RUNNING.load(Ordering::SeqCst) {
@@ -850,8 +850,12 @@ pub async fn get_nat_type(ms_timeout: u64) -> i32 {
 }
 
 // used for client to test which server is faster in case stop-servic=Y
+// Pemma Support: never connects anywhere.
 #[tokio::main(flavor = "current_thread")]
 async fn test_rendezvous_server_() {
+    if crate::pemma::NO_OUTSIDE_NETWORK {
+        return;
+    }
     let servers = Config::get_rendezvous_servers();
     if servers.len() <= 1 {
         return;
@@ -1067,7 +1071,8 @@ pub fn is_modifier(evt: &KeyEvent) -> bool {
 }
 
 pub fn check_software_update() {
-    if is_custom_client() {
+    // Pemma Support: no update check; Pemma's own updater installs new versions.
+    if crate::pemma::NO_OUTSIDE_NETWORK || is_custom_client() {
         return;
     }
     let opt = LocalConfig::get_option(keys::OPTION_ENABLE_CHECK_UPDATE);
@@ -1186,6 +1191,9 @@ fn process_software_update_check_response(bytes: Bytes) -> ResultType<()> {
 // Because the url is always `https://api.rustdesk.com/version/latest`.
 #[tokio::main(flavor = "current_thread")]
 pub async fn do_check_software_update() -> hbb_common::ResultType<()> {
+    if crate::pemma::NO_OUTSIDE_NETWORK {
+        return crate::pemma::no_outside_network();
+    }
     let (request, url) =
         hbb_common::version_check_request(hbb_common::VER_TYPE_RUSTDESK_CLIENT.to_string());
     let proxy_conf = Config::get_socks();
@@ -1478,6 +1486,9 @@ async fn tcp_proxy_request(
     body: &[u8],
     headers: Vec<HeaderEntry>,
 ) -> ResultType<HttpProxyResponse> {
+    if crate::pemma::NO_OUTSIDE_NETWORK {
+        return crate::pemma::no_outside_network();
+    }
     let tcp_addr = get_tcp_proxy_addr();
     if tcp_addr.is_empty() {
         bail!("No rendezvous server configured for TCP proxy");
@@ -1769,6 +1780,9 @@ async fn post_request_(
     danger_accept_invalid_cert: Option<bool>,
     original_danger_accept_invalid_cert: Option<bool>,
 ) -> ResultType<reqwest::Response> {
+    if crate::pemma::NO_OUTSIDE_NETWORK {
+        return crate::pemma::no_outside_network();
+    }
     let mut req = create_http_client_async(
         tls_type.unwrap_or(TlsType::Rustls),
         danger_accept_invalid_cert.unwrap_or(false),
@@ -1869,6 +1883,9 @@ async fn get_http_response_async(
     danger_accept_invalid_cert: Option<bool>,
     original_danger_accept_invalid_cert: Option<bool>,
 ) -> ResultType<reqwest::Response> {
+    if crate::pemma::NO_OUTSIDE_NETWORK {
+        return crate::pemma::no_outside_network();
+    }
     let http_client = create_http_client_async(
         tls_type.unwrap_or(TlsType::Rustls),
         danger_accept_invalid_cert.unwrap_or(false),
@@ -2809,6 +2826,10 @@ async fn test_bind_ipv6() -> ResultType<SocketAddr> {
 }
 
 pub async fn test_ipv6() -> Option<tokio::task::JoinHandle<()>> {
+    // Pemma Support: no public-address or STUN probe.
+    if crate::pemma::NO_OUTSIDE_NETWORK {
+        return None;
+    }
     {
         // One look and one claim of the minute, under one lock: two connections arriving
         // together would otherwise both find it over and both probe.

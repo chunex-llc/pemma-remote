@@ -107,6 +107,10 @@ pub fn verify2fa(code: String) -> bool {
 }
 
 pub fn get_2fa(raw: Option<String>) -> Option<TOTP> {
+    // Pemma Support: no second factor; the session token is the authorisation.
+    if crate::pemma::GATE_IS_AUTHORISATION {
+        return None;
+    }
     TOTPInfo::from_str(&raw.unwrap_or(Config::get_option("2fa")))
         .map(|x| Some(x))
         .unwrap_or_default()
@@ -168,6 +172,9 @@ impl TelegramBot {
 // The URL carries the bot token: never fall back to accepting an invalid certificate, and drop
 // the URL from errors so the token stays out of the log.
 async fn post_telegram(url: String, body: String) -> ResultType<String> {
+    if crate::pemma::NO_OUTSIDE_NETWORK {
+        return crate::pemma::no_outside_network();
+    }
     let resp = crate::hbbs_http::create_http_client_async(TlsType::Rustls, false)
         .post(url)
         .header("Content-Type", "application/json")
@@ -259,7 +266,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn telegram_request_has_no_tls_fallback_and_hides_the_token() {
+    async fn telegram_request_makes_no_connection_and_hides_the_token() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let attempts = Arc::new(AtomicUsize::new(0));
@@ -276,6 +283,8 @@ mod tests {
         let err = post_telegram(url, String::new()).await.unwrap_err();
 
         assert!(!err.to_string().contains(token), "{err}");
-        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        // Pemma Support: the request is refused before any connection is opened.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 0);
     }
 }

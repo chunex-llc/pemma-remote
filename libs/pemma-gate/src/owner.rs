@@ -1,0 +1,405 @@
+//! Who owns `session.json` and its folder.
+//!
+//! The file is believed because the updater service wrote it. If a standard user could create
+//! the folder (it is missing, or made with inherited ProgramData permissions) and write their own
+//! file there, the gate would admit them, so the owner of the open file and of its folder must be
+//! a trusted account.
+
+use std::fs::{File, Metadata};
+use std::path::Path;
+
+use crate::gate::Trust;
+
+/// `why` is a short reason for the log.
+pub(crate) type Check = Result<(), &'static str>;
+
+#[cfg(unix)]
+pub(crate) fn check_file(file: &File, meta: &Metadata, trust: Trust) -> Check {
+    let _ = file;
+    check_unix(meta, trust, "file")
+}
+
+#[cfg(unix)]
+pub(crate) fn check_folder(path: &Path, trust: Trust) -> Check {
+    // symlink_metadata: a link in place of the folder is not a folder.
+    let meta = std::fs::symlink_metadata(path).map_err(|_| "cannot stat the folder")?;
+    if !meta.is_dir() {
+        return Err("the folder is not a plain folder");
+    }
+    check_unix(&meta, trust, "folder")
+}
+
+#[cfg(unix)]
+fn check_unix(meta: &Metadata, trust: Trust, what: &'static str) -> Check {
+    use std::os::unix::fs::MetadataExt;
+    let wanted = match trust {
+        Trust::System => 0,
+        #[cfg(any(test, feature = "test-hooks"))]
+        Trust::Uid(uid) => uid,
+        #[cfg(any(test, feature = "test-hooks"))]
+        Trust::AnyOwner => return Ok(()),
+    };
+    if meta.uid() != wanted {
+        return Err(match what {
+            "file" => "the file is not owned by a trusted account",
+            _ => "the folder is not owned by a trusted account",
+        });
+    }
+    // Writable by group or others: someone else could replace it.
+    if meta.mode() & 0o022 != 0 {
+        return Err(match what {
+            "file" => "the file is writable by group or others",
+            _ => "the folder is writable by group or others",
+        });
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(crate) fn check_file(file: &File, _meta: &Metadata, trust: Trust) -> Check {
+    use std::os::windows::io::AsRawHandle;
+    #[cfg(any(test, feature = "test-hooks"))]
+    if trust == Trust::AnyOwner {
+        return Ok(());
+    }
+    let _ = trust;
+    let handle = file.as_raw_handle() as _;
+    // A hard link puts the same file under a name in a folder its writer controls.
+    match win::link_count(handle) {
+        Ok(1) => {}
+        Ok(_) => return Err("the file has more than one link"),
+        Err(_) => return Err("cannot read the file's link count"),
+    }
+    win::check_object(handle, win::Kind::File).map_err(|why| why.for_file())
+}
+
+#[cfg(windows)]
+pub(crate) fn check_folder(path: &Path, trust: Trust) -> Check {
+    #[cfg(any(test, feature = "test-hooks"))]
+    if trust == Trust::AnyOwner {
+        return Ok(());
+    }
+    let _ = trust;
+    let dir = win::open_folder(path)?;
+    use std::os::windows::io::AsRawHandle;
+    win::check_object(dir.as_raw_handle() as _, win::Kind::Folder).map_err(|why| why.for_folder())
+}
+
+#[cfg(windows)]
+pub(crate) mod win {
+    use std::fs::File;
+    use std::mem::{size_of, zeroed};
+    use std::path::Path;
+    use std::ptr::null_mut;
+
+    use winapi::shared::minwindef::{DWORD, LPVOID};
+    use winapi::shared::ntdef::HANDLE;
+    use winapi::um::accctrl::SE_FILE_OBJECT;
+    use winapi::um::aclapi::GetSecurityInfo;
+    use winapi::um::fileapi::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
+    use winapi::um::securitybaseapi::{CreateWellKnownSid, EqualSid, GetAce, GetAclInformation};
+    use winapi::um::winbase::LocalFree;
+    use winapi::um::winnt::{
+        ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR, PSID,
+    };
+
+    // WELL_KNOWN_SID_TYPE values (winnt.h).
+    #[cfg(test)]
+    pub(crate) const WIN_WORLD_SID: u32 = 1;
+    pub(crate) const WIN_LOCAL_SYSTEM_SID: u32 = 22;
+    pub(crate) const WIN_BUILTIN_ADMINISTRATORS_SID: u32 = 26;
+    #[cfg(test)]
+    pub(crate) const WIN_BUILTIN_USERS_SID: u32 = 27;
+    /// SECURITY_MAX_SID_SIZE.
+    const MAX_SID: usize = 68;
+
+    // Access rights (winnt.h). On a folder 0x2 is FILE_ADD_FILE and 0x4 FILE_ADD_SUBDIRECTORY;
+    // on a file the same bits are FILE_WRITE_DATA and FILE_APPEND_DATA.
+    const FILE_WRITE_DATA: u32 = 0x0002;
+    const FILE_APPEND_DATA: u32 = 0x0004;
+    const FILE_WRITE_EA: u32 = 0x0010;
+    const FILE_DELETE_CHILD: u32 = 0x0040;
+    const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+    const DELETE: u32 = 0x0001_0000;
+    const WRITE_DAC: u32 = 0x0004_0000;
+    const WRITE_OWNER: u32 = 0x0008_0000;
+    const GENERIC_ALL: u32 = 0x1000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    /// What would let someone other than SYSTEM or Administrators change a folder or what is in it.
+    const FOLDER_WRITE: u32 = FILE_WRITE_DATA
+        | FILE_APPEND_DATA
+        | FILE_DELETE_CHILD
+        | DELETE
+        | WRITE_DAC
+        | WRITE_OWNER
+        | GENERIC_WRITE
+        | GENERIC_ALL;
+    /// The same for a file, which also has its attributes and extended attributes.
+    const FILE_WRITE: u32 = FOLDER_WRITE | FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA;
+
+    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+    const ACCESS_DENIED_ACE_TYPE: u8 = 1;
+    const INHERIT_ONLY_ACE: u8 = 0x08;
+
+    #[repr(C)]
+    struct AceHeader {
+        ace_type: u8,
+        ace_flags: u8,
+        ace_size: u16,
+    }
+
+    /// ACCESS_ALLOWED_ACE: the SID follows `mask`, starting at `sid_start`.
+    #[repr(C)]
+    struct AllowedAce {
+        header: AceHeader,
+        mask: u32,
+        // The SID follows, from offset 8.
+        sid_start: u32,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(crate) enum Kind {
+        File,
+        Folder,
+    }
+
+    /// Why an object was refused, said once for a file and once for a folder.
+    #[derive(Debug, PartialEq, Eq)]
+    pub(crate) enum Why {
+        Owner,
+        CannotRead,
+        NullDacl,
+        UnknownAce,
+        /// An allow entry (its mask and flags) for an account that is not SYSTEM or Administrators.
+        WritableBy(u32, u8),
+    }
+
+    impl Why {
+        pub(crate) fn for_file(self) -> &'static str {
+            match self {
+                Why::Owner => "the file is not owned by SYSTEM or Administrators",
+                Why::CannotRead => "cannot read the file's owner and permissions",
+                Why::NullDacl => "the file has no access list",
+                Why::UnknownAce => "the file's access list has an entry this check does not know",
+                Why::WritableBy(..) => "the file can be written by an account other than SYSTEM or Administrators",
+            }
+        }
+
+        pub(crate) fn for_folder(self) -> &'static str {
+            match self {
+                Why::Owner => "the folder is not owned by SYSTEM or Administrators",
+                Why::CannotRead => "cannot read the folder's owner and permissions",
+                Why::NullDacl => "the folder has no access list",
+                Why::UnknownAce => "the folder's access list has an entry this check does not know",
+                Why::WritableBy(..) => "the folder can be changed by an account other than SYSTEM or Administrators",
+            }
+        }
+    }
+
+    /// Whether `sid` is the well-known SID of `kind`.
+    pub(crate) fn sid_is(kind: u32, sid: PSID) -> bool {
+        let mut buf = [0u8; MAX_SID];
+        let mut len = MAX_SID as DWORD;
+        unsafe {
+            CreateWellKnownSid(kind as _, null_mut(), buf.as_mut_ptr() as PSID, &mut len) != 0
+                && EqualSid(buf.as_mut_ptr() as PSID, sid) != 0
+        }
+    }
+
+    pub(crate) fn is_trusted_sid(sid: PSID) -> bool {
+        sid_is(WIN_LOCAL_SYSTEM_SID, sid) || sid_is(WIN_BUILTIN_ADMINISTRATORS_SID, sid)
+    }
+
+    /// Opens a folder by handle, without following a link: a junction or symlink is opened itself
+    /// and refused.
+    pub(crate) fn open_folder(path: &Path) -> Result<File, &'static str> {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        // BACKUP_SEMANTICS opens a directory; OPEN_REPARSE_POINT opens a link itself.
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        let dir = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .map_err(|_| "cannot open the folder")?;
+        let meta = dir.metadata().map_err(|_| "cannot stat the folder")?;
+        if !meta.is_dir() || meta.file_attributes() & 0x400 != 0 {
+            return Err("the folder is not a plain folder");
+        }
+        Ok(dir)
+    }
+
+    /// `nNumberOfLinks` of the open file.
+    pub(crate) fn link_count(handle: HANDLE) -> std::io::Result<u32> {
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
+        if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(info.nNumberOfLinks)
+    }
+
+    /// The owner of the open object must be SYSTEM or Administrators, and its DACL must not let any
+    /// other account change it (or, for a folder, what is in it). Any error refuses.
+    pub(crate) fn check_object(handle: HANDLE, kind: Kind) -> Result<(), Why> {
+        let mut owner: PSID = null_mut();
+        let mut dacl: *mut winapi::um::winnt::ACL = null_mut();
+        let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+        let status = unsafe {
+            GetSecurityInfo(
+                handle,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &mut owner,
+                null_mut(),
+                &mut dacl,
+                null_mut(),
+                &mut descriptor,
+            )
+        };
+        if status != 0 {
+            return Err(Why::CannotRead);
+        }
+        let result = (|| {
+            if owner.is_null() || !is_trusted_sid(owner) {
+                return Err(Why::Owner);
+            }
+            dacl_is_safe(dacl, kind)
+        })();
+        unsafe { LocalFree(descriptor as _) };
+        result
+    }
+
+    /// Reads the owner of the object behind the open handle and says whether SYSTEM or
+    /// Administrators own it. For tests and diagnostics.
+    #[cfg(test)]
+    pub(crate) fn owner_is_trusted(handle: HANDLE) -> std::io::Result<bool> {
+        let mut owner: PSID = null_mut();
+        let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+        let status = unsafe {
+            GetSecurityInfo(
+                handle,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                &mut owner,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                &mut descriptor,
+            )
+        };
+        if status != 0 {
+            return Err(std::io::Error::from_raw_os_error(status as i32));
+        }
+        let trusted = !owner.is_null() && is_trusted_sid(owner);
+        unsafe { LocalFree(descriptor as _) };
+        Ok(trusted)
+    }
+
+    /// The DACL, read from an open handle and checked on its own (the owner is not looked at).
+    #[cfg(test)]
+    pub(crate) fn dacl_of_handle_is_safe(handle: HANDLE, kind: Kind) -> Result<(), Why> {
+        let mut dacl: *mut winapi::um::winnt::ACL = null_mut();
+        let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+        let status = unsafe {
+            GetSecurityInfo(
+                handle,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                &mut dacl,
+                null_mut(),
+                &mut descriptor,
+            )
+        };
+        if status != 0 {
+            return Err(Why::CannotRead);
+        }
+        let result = dacl_is_safe(dacl, kind);
+        unsafe { LocalFree(descriptor as _) };
+        result
+    }
+
+    /// Refuses a missing DACL, an entry of a kind it does not know, and any allow entry that
+    /// applies to the object itself and gives an account other than SYSTEM or Administrators a
+    /// right that changes it.
+    fn dacl_is_safe(dacl: *mut winapi::um::winnt::ACL, kind: Kind) -> Result<(), Why> {
+        // A NULL DACL grants everyone everything.
+        if dacl.is_null() {
+            return Err(Why::NullDacl);
+        }
+        let dangerous = match kind {
+            Kind::File => FILE_WRITE,
+            Kind::Folder => FOLDER_WRITE,
+        };
+        let mut size: ACL_SIZE_INFORMATION = unsafe { zeroed() };
+        const ACL_SIZE_INFORMATION_CLASS: u32 = 2;
+        let ok = unsafe {
+            GetAclInformation(
+                dacl,
+                &mut size as *mut _ as LPVOID,
+                size_of::<ACL_SIZE_INFORMATION>() as DWORD,
+                ACL_SIZE_INFORMATION_CLASS as _,
+            )
+        };
+        if ok == 0 {
+            return Err(Why::CannotRead);
+        }
+        for index in 0..size.AceCount {
+            let mut ace: LPVOID = null_mut();
+            if unsafe { GetAce(dacl, index, &mut ace) } == 0 || ace.is_null() {
+                return Err(Why::CannotRead);
+            }
+            let header = unsafe { &*(ace as *const AceHeader) };
+            match header.ace_type {
+                // A deny entry only takes rights away.
+                ACCESS_DENIED_ACE_TYPE => continue,
+                ACCESS_ALLOWED_ACE_TYPE => {}
+                _ => return Err(Why::UnknownAce),
+            }
+            if (header.ace_size as usize) < size_of::<AllowedAce>() {
+                return Err(Why::UnknownAce);
+            }
+            // Inherit-only: it does not apply to this object, only to what is made inside it.
+            if header.ace_flags & INHERIT_ONLY_ACE != 0 {
+                continue;
+            }
+            let allowed = unsafe { &*(ace as *const AllowedAce) };
+            if allowed.mask & dangerous == 0 {
+                continue;
+            }
+            // The SID starts at `sid_start`, 8 bytes in; derive the pointer from the whole ACE.
+            let sid = unsafe { (ace as *const u8).add(8) } as PSID;
+            if !is_trusted_sid(sid) {
+                return Err(Why::WritableBy(allowed.mask, header.ace_flags));
+            }
+        }
+        Ok(())
+    }
+
+    /// `FOLDERID_ProgramData`, or `None` if the shell cannot say.
+    pub(crate) fn program_data() -> Option<std::path::PathBuf> {
+        use std::os::windows::ffi::OsStringExt;
+        use winapi::shared::winerror::S_OK;
+        use winapi::um::combaseapi::CoTaskMemFree;
+        use winapi::um::knownfolders::FOLDERID_ProgramData;
+        use winapi::um::shlobj::SHGetKnownFolderPath;
+        let mut raw: winapi::shared::ntdef::PWSTR = null_mut();
+        let hr = unsafe { SHGetKnownFolderPath(&FOLDERID_ProgramData, 0, null_mut(), &mut raw) };
+        let path = if hr == S_OK && !raw.is_null() {
+            let mut len = 0;
+            while unsafe { *raw.add(len) } != 0 {
+                len += 1;
+            }
+            let wide = unsafe { std::slice::from_raw_parts(raw, len) };
+            Some(std::path::PathBuf::from(std::ffi::OsString::from_wide(wide)))
+        } else {
+            None
+        };
+        if !raw.is_null() {
+            unsafe { CoTaskMemFree(raw as _) };
+        }
+        path
+    }
+}

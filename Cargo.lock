@@ -5930,6 +5930,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "pemma-gate"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "libc",
+ "log",
+ "serde 1.0.228",
+ "serde_json 1.0.118",
+ "sha2",
+ "socket2 0.5.10",
+ "subtle",
+ "tempfile",
+ "tokio",
+ "winapi 0.3.9",
+]
+
+[[package]]
 name = "percent-encoding"
 version = "2.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7122,6 +7139,7 @@ dependencies = [
  "openssl",
  "os-version",
  "parity-tokio-ipc",
+ "pemma-gate",
  "percent-encoding",
  "piet",
  "piet-coregraphics",

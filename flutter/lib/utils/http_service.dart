@@ -15,6 +15,11 @@ class HttpService {
     Map<String, String>? headers,
     dynamic body,
   }) async {
+    // Pemma Support: this app makes no outside connections (no account, address book,
+    // audit or update server). Every Dart HTTP call goes through here.
+    if (kNoOutsideNetwork) {
+      throw Exception('Pemma Support makes no outside connections');
+    }
     headers ??= {'Content-Type': 'application/json'};
 
     // Use Rust HTTP implementation for non-web platforms for consistency.
