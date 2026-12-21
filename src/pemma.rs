@@ -198,7 +198,8 @@ pub const STRAY_BANNER: &str = "stray banner: ";
 /// host starts another only when it is not.
 #[cfg(windows)]
 pub fn banner_running() -> bool {
-    use winapi::um::{synchapi::WaitForSingleObject, winbase::WAIT_TIMEOUT};
+    use winapi::um::synchapi::WaitForSingleObject;
+    const WAIT_TIMEOUT: u32 = 0x102;
     BANNER_PROCESS
         .lock()
         .ok()
