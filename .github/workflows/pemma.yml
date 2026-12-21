@@ -422,6 +422,23 @@ jobs:
           if ($info.CompanyName -ne 'Chunex LLC') { throw "CompanyName is '$($info.CompanyName)'" }
           Get-Item $exe | Select-Object Name, Length
 
+      - name: Refuses to unpack for the service into a folder anyone can write
+        # A privileged run must never use a folder a standard user could have prepared. Make the
+        # parent folder the way a user could (it inherits ProgramData's permissions), and see that
+        # the install command refuses and creates no service.
+        shell: pwsh
+        run: |
+          $exe = (Resolve-Path ./pemma-support-remote/pemma-support-remote.exe).Path
+          New-Item -ItemType Directory "$env:ProgramData\PemmaSupportRemote" | Out-Null
+          icacls "$env:ProgramData\PemmaSupportRemote" | Out-String | Write-Host
+          $p = Start-Process -FilePath $exe -ArgumentList '--install-service' -Wait -PassThru
+          Write-Host "exit code $($p.ExitCode)"
+          if ($p.ExitCode -eq 0) { throw "it installed the service from an unprotected folder" }
+          if (Get-Service -Name "Pemma Support" -ErrorAction SilentlyContinue) { throw "a service was created anyway" }
+          $left = Get-ChildItem "$env:ProgramData\PemmaSupportRemote" -Recurse -File -ErrorAction SilentlyContinue
+          if ($left) { throw "files were unpacked into an unprotected folder: $($left.FullName -join ', ')" }
+          Remove-Item -Recurse -Force "$env:ProgramData\PemmaSupportRemote"
+
       - name: Run it as the service (install, listen, check the folder, remove)
         # A real run on a real Windows machine: install the service as LocalSystem from the one
         # file, see that it listens on 127.0.0.1:21118 and that what it unpacked is protected, then
