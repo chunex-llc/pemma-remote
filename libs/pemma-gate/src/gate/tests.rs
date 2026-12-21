@@ -39,9 +39,17 @@ fn rfc3339(t: SystemTime) -> String {
     chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
-/// Writes `session.json` as if the updater had written it at `written`.
+/// Writes `session.json` as if the updater had written it at `written`, in `{dir}/updater/remote`
+/// (the layout of the contract: the file, its folder, and `{updater}` above it).
 fn write_session_at(dir: &Path, json: &str, written: SystemTime) -> PathBuf {
-    let path = dir.join("session.json");
+    let folder = dir.join("updater").join("remote");
+    std::fs::create_dir_all(&folder).unwrap();
+    write_session_in(&folder, json, written)
+}
+
+/// The same, in exactly `folder`.
+fn write_session_in(folder: &Path, json: &str, written: SystemTime) -> PathBuf {
+    let path = folder.join("session.json");
     std::fs::write(&path, json).unwrap();
     #[cfg(unix)]
     {
@@ -184,9 +192,9 @@ async fn ten_minutes_exactly_is_allowed() {
 #[tokio::test]
 async fn missing_or_malformed_files_are_refused() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("session.json");
+    let path = dir.path().join("updater").join("remote").join("session.json");
     let gate = gate(path.clone());
-    // No file.
+    // No file, and no folders.
     assert!(matches!(
         admit_bytes(&gate, &frame(&TOKEN)).await,
         Err(Refused::NoSession(_))
@@ -425,13 +433,43 @@ mod unix_owner {
     async fn a_folder_writable_by_group_or_others_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let path = good_session(dir.path());
-        set_mode(dir.path(), 0o777);
+        let remote = path.parent().unwrap();
+        set_mode(remote, 0o777);
         assert_eq!(
             admit_bytes(&gate(path.clone()), &frame(&TOKEN)).await,
             Err(Refused::NoSession("the folder is writable by group or others"))
         );
-        set_mode(dir.path(), 0o755);
+        set_mode(remote, 0o755);
         assert_eq!(admit_bytes(&gate(path), &frame(&TOKEN)).await, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn an_updater_folder_writable_by_group_or_others_is_refused() {
+        // Whoever can write `{updater}` could swap `remote` for one of their own.
+        let dir = tempfile::tempdir().unwrap();
+        let path = good_session(dir.path());
+        let updater = path.parent().unwrap().parent().unwrap();
+        set_mode(updater, 0o775);
+        assert_eq!(
+            admit_bytes(&gate(path.clone()), &frame(&TOKEN)).await,
+            Err(Refused::NoSession("the folder is writable by group or others"))
+        );
+        set_mode(updater, 0o755);
+        assert_eq!(admit_bytes(&gate(path), &frame(&TOKEN)).await, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn an_updater_folder_of_another_owner_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = good_session(dir.path());
+        // The file and `remote` belong to this user; only `{updater}` is judged not to.
+        let me = unsafe { libc::geteuid() };
+        let remote = path.parent().unwrap();
+        let updater = remote.parent().unwrap();
+        // Same owner for the folder check and the file, so a different policy is not enough:
+        // check the folder directly.
+        assert_eq!(crate::owner::check_folder(updater, Trust::Uid(me)), Ok(()));
+        assert!(crate::owner::check_folder(updater, Trust::Uid(me.wrapping_add(1))).is_err());
     }
 
     #[tokio::test]
@@ -448,7 +486,7 @@ mod unix_owner {
         );
         assert_eq!(
             admit_bytes(&not_me, &frame(&TOKEN)).await,
-            Err(Refused::NoSession("the file is not owned by a trusted account"))
+            Err(Refused::NoSession("the folder is not owned by a trusted account"))
         );
         assert!(path.exists());
     }
@@ -463,7 +501,7 @@ mod unix_owner {
         let host = Gate::new(path.clone());
         assert_eq!(
             admit_bytes(&host, &frame(&TOKEN)).await,
-            Err(Refused::NoSession("the file is not owned by a trusted account"))
+            Err(Refused::NoSession("the folder is not owned by a trusted account"))
         );
         assert!(path.exists());
     }
@@ -471,7 +509,9 @@ mod unix_owner {
     #[tokio::test]
     async fn a_fifo_in_place_of_the_file_does_not_hold_the_gate() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("session.json");
+        let folder = dir.path().join("updater").join("remote");
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("session.json");
         let c = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0);
         let gate = gate(path);
@@ -486,7 +526,7 @@ mod unix_owner {
         let dir = tempfile::tempdir().unwrap();
         let real = dir.path().join("real");
         std::fs::create_dir(&real).unwrap();
-        good_session(&real);
+        write_session_in(&real, &session_json(&TOKEN, SystemTime::now() + Duration::from_secs(300)), SystemTime::now());
         let link = dir.path().join("link");
         std::os::unix::fs::symlink(&real, &link).unwrap();
         // The file is reached through the link to its folder.
@@ -604,7 +644,7 @@ mod windows_owner {
     #[test]
     fn a_folder_that_lets_users_add_files_or_change_it_is_refused() {
         // add file, add subdirectory, delete child, delete, change permissions, take ownership
-        for right in ["WD", "AD", "DC", "D", "WDAC", "WO", "GW", "GA"] {
+        for right in ["WD", "AD", "DC", "WA", "WEA", "D", "WDAC", "WO", "GW", "GA"] {
             let dir = protected_folder();
             icacls(&[&s(dir.path()), "/grant", &format!("{USERS}:({right})")]);
             assert!(matches!(folder_dacl(dir.path()), Err(Why::WritableBy(..))), "{}", right);
@@ -681,36 +721,74 @@ mod windows_owner {
         assert!(crate::session_dir().starts_with(&base));
     }
 
-    #[tokio::test]
-    async fn the_hosts_policy_admits_a_protected_location_when_its_owner_is_trusted() {
-        // `{updater}\remote\session.json`, protected the way the updater should make it. Whether
-        // the owner is trusted depends on the account running the test (elevated administrators
-        // own what they make as Administrators), so the answer must follow the owner check.
-        let root = protected_folder();
-        let remote = root.path().join("remote");
-        std::fs::create_dir(&remote).unwrap();
-        icacls(&[&s(&remote), "/inheritance:r", "/grant:r", &format!("{SYSTEM}:(OI)(CI)F"), &format!("{ADMINS}:(OI)(CI)F")]);
-        strip_current_user(&remote);
-        let path = remote.join("session.json");
-        let now = SystemTime::now();
-        std::fs::write(&path, session_json(&TOKEN, now + Duration::from_secs(300))).unwrap();
-        icacls(&[&s(&path), "/inheritance:r", "/grant:r", &format!("{SYSTEM}:F"), &format!("{ADMINS}:F")]);
-        strip_current_user(&path);
-        let owners_trusted = {
-            let f = std::fs::File::open(&path).unwrap();
-            let d = open_folder(&remote).unwrap();
-            let u = open_folder(root.path()).unwrap();
-            owner_is_trusted(f.as_raw_handle() as _).unwrap()
-                && owner_is_trusted(d.as_raw_handle() as _).unwrap()
-                && owner_is_trusted(u.as_raw_handle() as _).unwrap()
-        };
-        let result = admit_bytes(&Gate::new(path.clone()), &frame(&TOKEN)).await;
-        assert_eq!(result.is_ok(), owners_trusted, "{:?}", result);
-        // And a Users-writable `remote` folder is refused whoever owns it.
-        icacls(&[&s(&remote), "/grant", &format!("{USERS}:(OI)(CI)(WD)")]);
-        std::fs::write(&path, session_json(&TOKEN, now + Duration::from_secs(300))).unwrap();
-        assert!(admit_bytes(&Gate::new(path), &frame(&TOKEN)).await.is_err());
+    /// Makes `path` what the updater should: SYSTEM and Administrators full control, everyone
+    /// else read only, nothing inherited, owned by Administrators.
+    fn protect(path: &Path) {
+        let p = s(path);
+        icacls(&[&p, "/inheritance:r", "/grant:r", &format!("{SYSTEM}:(OI)(CI)F"), &format!("{ADMINS}:(OI)(CI)F"), &format!("{USERS}:(OI)(CI)RX")]);
+        strip_current_user(path);
+        icacls(&[&p, "/setowner", "Administrators"]);
     }
+
+    #[tokio::test]
+    async fn the_hosts_policy_admits_a_protected_location_owned_by_administrators() {
+        // `{updater}\remote\session.json` as the updater should make it, with the host's real
+        // policy (SYSTEM or Administrators own it, nobody else can change it): the session is
+        // admitted, and the file is gone.
+        let base = tempfile::tempdir().unwrap();
+        let updater = base.path().join("updater");
+        std::fs::create_dir(&updater).unwrap();
+        protect(&updater);
+        let remote = updater.join("remote");
+        std::fs::create_dir(&remote).unwrap();
+        protect(&remote);
+        let path = remote.join("session.json");
+        std::fs::write(&path, session_json(&TOKEN, SystemTime::now() + Duration::from_secs(300))).unwrap();
+        let p = s(&path);
+        icacls(&[&p, "/inheritance:r", "/grant:r", &format!("{SYSTEM}:F"), &format!("{ADMINS}:F"), &format!("{USERS}:R")]);
+        strip_current_user(&path);
+        icacls(&[&p, "/setowner", "Administrators"]);
+        let result = admit_bytes(&Gate::new(path.clone()), &frame(&TOKEN)).await;
+        assert_eq!(result, Ok(()), "{}{}{}", dump(&updater), dump(&remote), dump(&path));
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn a_users_writable_remote_folder_is_refused_even_when_administrators_own_it() {
+        let base = tempfile::tempdir().unwrap();
+        let updater = base.path().join("updater");
+        std::fs::create_dir(&updater).unwrap();
+        protect(&updater);
+        let remote = updater.join("remote");
+        std::fs::create_dir(&remote).unwrap();
+        protect(&remote);
+        icacls(&[&s(&remote), "/grant", &format!("{USERS}:(OI)(CI)(WD)")]);
+        let path = remote.join("session.json");
+        std::fs::write(&path, session_json(&TOKEN, SystemTime::now() + Duration::from_secs(300))).unwrap();
+        assert!(admit_bytes(&Gate::new(path.clone()), &frame(&TOKEN)).await.is_err());
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn the_folders_are_pinned_without_delete_sharing_while_the_file_is_read() {
+        let base = tempfile::tempdir().unwrap();
+        let updater = base.path().join("updater");
+        let remote = updater.join("remote");
+        std::fs::create_dir_all(&remote).unwrap();
+        let path = remote.join("session.json");
+        let pins = crate::owner::pin_folders(&path, Trust::AnyOwner).unwrap();
+        assert!(
+            std::fs::rename(&remote, updater.join("moved")).is_err(),
+            "`remote` cannot be renamed away while pinned"
+        );
+        assert!(
+            std::fs::rename(&updater, base.path().join("moved-updater")).is_err(),
+            "the updater folder cannot be renamed away while pinned"
+        );
+        drop(pins);
+        std::fs::rename(&remote, updater.join("moved")).expect("free again once the pins are dropped");
+    }
+
 }
 
 #[tokio::test]

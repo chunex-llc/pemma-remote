@@ -75,7 +75,7 @@ use windows::Win32::{
         CloseHandle as WinCloseHandle, ERROR_SERVICE_DOES_NOT_EXIST, HANDLE as WinHANDLE,
     },
     Security::{
-        GetTokenInformation as WinGetTokenInformation, IsWellKnownSid, TokenUser,
+        EqualSid, GetTokenInformation as WinGetTokenInformation, IsWellKnownSid, TokenUser,
         WinLocalSystemSid, TOKEN_QUERY as WIN_TOKEN_QUERY, TOKEN_USER,
     },
     System::Diagnostics::ToolHelp::{
@@ -695,6 +695,9 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
     // Tell the system that the service is running now
     status_handle.set_service_status(next_status)?;
 
+    // Pemma Support: the service owns the remote screen's listener and token gate.
+    crate::pemma::start_service();
+
     let mut session_id = unsafe { get_current_session(share_rdp()) };
     log::info!("session id {}", session_id);
     let mut h_process = launch_server(session_id, true).await.unwrap_or(NULL);
@@ -824,7 +827,10 @@ async fn launch_server(session_id: DWORD, close_first: bool) -> ResultType<HANDL
         "\"{}\" --server",
         std::env::current_exe()?.to_str().unwrap_or("")
     );
-    launch_privileged_process(session_id, &cmd)
+    let host = launch_privileged_process(session_id, &cmd)?;
+    // Pemma Support: this is the host that admitted remote-screen connections are handed to.
+    crate::pemma::host_launched(host);
+    Ok(host)
 }
 
 pub fn launch_privileged_process(session_id: DWORD, cmd: &str) -> ResultType<HANDLE> {
@@ -2706,6 +2712,50 @@ pub fn is_process_running_as_system(process_id: DWORD) -> ResultType<bool> {
             let _ = WinCloseHandle(token);
         }
         let _ = WinCloseHandle(process);
+        result
+    }
+}
+
+/// Whether process `process_id` runs as LocalSystem or as the user logged on to the session the
+/// service is serving. A pipe served by anyone else is not the connection manager.
+pub fn is_process_system_or_console_user(process_id: DWORD) -> ResultType<bool> {
+    if is_process_running_as_system(process_id)? {
+        return Ok(true);
+    }
+    unsafe {
+        let session = get_current_session(share_rdp());
+        if session == u32::MAX {
+            bail!("There is no active session");
+        }
+        let console_token = get_user_token(session, true);
+        if console_token.is_null() {
+            bail!("Failed to read the user of session {}", session);
+        }
+        let console_token = WinHANDLE(console_token as _);
+        let process = match WinOpenProcess(WIN_PROCESS_QUERY_LIMITED_INFORMATION, false, process_id) {
+            Ok(process) => process,
+            Err(e) => {
+                let _ = WinCloseHandle(console_token);
+                bail!("Failed to open process {}: {}", process_id, e);
+            }
+        };
+        let mut process_token = WinHANDLE::default();
+        let result = (|| -> ResultType<bool> {
+            WinOpenProcessToken(process, WIN_TOKEN_QUERY, &mut process_token)
+                .map_err(|e| anyhow!("Failed to open process {} token: {}", process_id, e))?;
+            let console_buffer = read_token_user_buffer(console_token, "console user")?;
+            let process_buffer = read_token_user_buffer(process_token, "process")?;
+            let console_user: TOKEN_USER =
+                std::ptr::read_unaligned(console_buffer.as_ptr() as *const TOKEN_USER);
+            let process_user: TOKEN_USER =
+                std::ptr::read_unaligned(process_buffer.as_ptr() as *const TOKEN_USER);
+            Ok(EqualSid(console_user.User.Sid, process_user.User.Sid).is_ok())
+        })();
+        if !process_token.is_invalid() {
+            let _ = WinCloseHandle(process_token);
+        }
+        let _ = WinCloseHandle(process);
+        let _ = WinCloseHandle(console_token);
         result
     }
 }

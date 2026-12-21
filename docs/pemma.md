@@ -20,16 +20,38 @@ There is no RustDesk server, ID, password, relay or account here. A session work
 The host listens on `127.0.0.1:21118` and on nothing else that accepts remote control. It binds no
 other network address and makes no outbound connection (see *No network* below).
 
-Only a privileged process listens: LocalSystem on Windows, root elsewhere. A `--server` that an ordinary
-user started (the GUI's own "local hosting", a copy run by hand) logs that it is not listening and does
-not bind. On Windows the socket is bound with `SO_EXCLUSIVEADDRUSE`, so no other process can bind the
-port while the host holds it.
+The **long-lived privileged service** owns the one listener and the token gate: the Windows service
+process (LocalSystem), or the root LaunchDaemon on macOS. It binds the port once, when it starts, and
+does not release it for as long as it runs. On Windows the socket is bound with `SO_EXCLUSIVEADDRUSE`,
+so no other process can bind the port while the service holds it. The per-session host (`--server`)
+does not listen at all, so relaunching it when the console session changes never frees the port. A
+`--server` that a user started by hand has no listener to offer and, because the service did not
+launch it, is never given a connection.
 
-The service closes and relaunches its per-session `--server` process when the console session changes,
-and the port is free for a moment in between. A standard user could bind it then and receive a token.
-Closing that gap (the service holding the listener and handing already-gated connections to the session
-process) is a redesign of how the service and `--server` share a connection and is not part of this
-slice, so **the agent must do the check below**.
+### How an admitted connection reaches the host
+
+The service checks the token and deletes `session.json` itself, then passes **that one socket** to the
+host process it launched for the current session. The host continues exactly as it would for a
+connection it had accepted itself.
+
+- The target is the process id the service holds from launching the host (Windows: the process handle
+  `CreateProcessAsUser` returned, which the service keeps open so the id cannot be reused; macOS: the
+  child it started). It is never chosen by a name, a path, or anything a peer sends.
+- The host connects to the service's endpoint (Windows: the named pipe `\\.\pipe\PemmaSupport-host`,
+  created first-instance with a DACL for SYSTEM only; macOS: the Unix socket
+  `/var/run/pemma-support-host.sock`). The service asks the operating system who connected
+  (`GetNamedPipeClientProcessId`, `SO_PEERCRED`/`LOCAL_PEERPID`) and uses only a connection from the
+  process it launched. Anyone else's connection is dropped and logged, and receives nothing.
+- Windows passes the socket with `WSADuplicateSocket` *for that process id*, so no other process could
+  import it even if the information leaked, and keeps its own socket until the host has said it took
+  it. macOS passes the descriptor in `SCM_RIGHTS` on the connected Unix socket.
+- The host, in turn, checks who serves the endpoint before it uses it: on Windows the pipe's server is
+  LocalSystem and runs this program's image; on macOS the socket is served by uid 0.
+- If no host is connected (a relaunch is in progress) the admitted connection is held for up to 5
+  seconds for the new one, then closed without a word. A link belongs to the host it was made with: when
+  the service launches another host, the old link is no longer used.
+- On macOS the launcher runs the host through `launchctl asuser`, so a direct child of the launched
+  process is accepted as the host too.
 
 ### The agent MUST check who is listening
 
@@ -53,8 +75,9 @@ serving that connection is the Pemma Support remote service running as LocalSyst
 
 The token is a one-time secret: a process that is not the service must never receive it.
 
-On macOS the same check applies with the owning process's uid being 0 (but see *macOS* below: the
-listener does not run there yet).
+The service-held listener closes the relaunch gap, so a standard user can no longer take the port. This
+check stays as a second defence (and against a service that is not the real one). On macOS the owning
+process's uid must be 0.
 
 ## The token frame (what a viewer sends first)
 
@@ -96,20 +119,24 @@ A connection is admitted only when all of these hold; the file is read again for
 - **who made it**: the open file, and the folder it is in, are owned by a trusted account, or the file
   is not believed. Windows: the owner (read with `GetSecurityInfo` on the open handle) is SYSTEM
   (`S-1-5-18`) or Administrators (`S-1-5-32-544`), and the folder is a plain folder, not a link.
-  Unix: `uid == 0`, and neither the file nor the folder is writable by group or others.
+  Unix: `uid == 0`, and neither the file, `remote` nor `{updater}` is writable by group or others.
   Windows also reads the DACL of the open file and of the folder, and refuses a missing (NULL) DACL,
   an entry type it does not know, and any allow entry that applies to the object itself (not
   inherit-only) and gives an account other than SYSTEM or Administrators any of: add file, add
-  subdirectory, delete child, delete, change permissions, take ownership, generic write or all (for the
-  file, also write data, append, write attributes, write extended attributes). Any error reading
+  subdirectory, delete child, write attributes, write extended attributes, delete, change permissions,
+  take ownership, generic write or all (for the file, write data and append are the same bits). Any error reading
   these refuses. The file must have exactly one link (a hard link puts the same file under a name in
   a folder someone else controls). The same folder rule applies to `{updater}` (`PemmaSupportUpdate`)
-  above `remote`, so a pre-created `{updater}` cannot swap `remote`; each is opened by handle without
-  following a link, and a junction or symlink is refused.
+  above `remote`, so a pre-created `{updater}` cannot swap `remote`. `{updater}` and `remote` are opened
+  by handle without following a link (a junction or symlink is refused) and **held open without delete
+  sharing from before the file is opened until it has been deleted**, so neither can be renamed away in
+  between, and the folder checks are made on those same handles.
   The updater must therefore create `{updater}`, `remote` and the file as SYSTEM, with protected
   permissions (inheritance removed; SYSTEM and Administrators full control, others at most read). A
   folder that inherits `%ProgramData%`'s permissions lets standard users create files in it and is
-  refused;
+  refused. **If `{updater}` or `remote` already exists and the updater does not own it, the updater must
+  rename it away and create a fresh one; it must never take ownership of it, or change its permissions,
+  in place** (a user who pre-created it may hold handles or hard links into it);
 - the frame's SHA-256 equals `tokenSha256` (compared in constant time);
 - the time now is before `expiresAt`;
 - `expiresAt` is at most 10 minutes after the file was **written**, taken as the file's last-modified
@@ -156,40 +183,26 @@ URL is dropped, so the connection window never fetches one.
 - Terminal and screen control can likewise make the PC connect anywhere; "no network" means the host
   program makes no connection of its own, not that a controller's commands are confined.
 
-## Next slice
+## Remaining work
 
-These are agreed and not part of this change:
+- **Windows and macOS have never run this on a real machine.** The handoff and the pipe and DACL checks
+  are compiled, and tested where a CI runner can, but a real service-launches-host-hands-a-socket
+  session on a Windows or macOS PC has not been seen.
+- macOS: the daemon launches the host itself with `launchctl asuser <uid>`, so the installer must not
+  also install a LaunchAgent that starts `--server` (a second host would find the per-user IPC taken and
+  exit). Whether a screen-recording permission granted to the app is honoured for a host started this
+  way is for the installer slice to settle on a real Mac.
+- Connections that are still open when the service restarts can keep the exclusive bind from succeeding
+  for several minutes (they linger in TIME_WAIT-like states) and so delay the new service's listener; the
+  retry loop keeps trying every second.
 
-- The gate and the listener move into the long-lived service (LocalSystem on Windows, root on macOS),
-  and an admitted connection is handed only to the session process that the service itself launched
-  (`WSADuplicateSocket` on Windows, `SCM_RIGHTS` on macOS). The listener is then never released across
-  `--server` relaunches, and the macOS host can delete the root-owned `session.json`. The exclusive
-  bind stays.
-- Until then, connections still open after a `--server` relaunch can keep the exclusive bind from
-  succeeding for several minutes (they linger in TIME_WAIT-like states), delaying the new host's
-  listener; the retry loop keeps trying every second.
-- Check who owns the connection-manager pipe (`\\.\pipe\RustDesk\query_cm`) before using it, so
-  another local account cannot squat it and act as the session's connection manager.
+## The connection manager's pipe
 
-## macOS
-
-The macOS service is a root LaunchDaemon, but the `--server` process that captures the screen runs as
-the console user in a LaunchAgent. The listener in that process is not root, so it neither binds (see
-*The listener*) nor could it delete a root-owned `session.json`. The macOS host therefore does not
-accept sessions yet. The arrangement that works on both platforms is the one described above: the root
-service owns the listener and the gate and hands each admitted connection to the session process
-(`SCM_RIGHTS` over the existing root-service socket on macOS, `WSADuplicateSocket` on Windows). That is
-a separate change.
-
-## No network
-
-The host makes no connection of its own. Removed from the source: the rendezvous mediator (ID server
-registration, hole punching, relay, LAN listener), LAN discovery and Wake-on-LAN, the heartbeat to the
-API server, the account and OpenID sign-in, recording upload, the update downloader and updater. Kept in
-the source because FFI signatures or platform code still refer to them, and shut by a check of
-`pemma::NO_OUTSIDE_NETWORK` that returns an error first: the HTTP functions of `src/common.rs`
-(`post_request_`, `get_http_response_async`, `tcp_proxy_request`, `do_check_software_update`), the NAT and
-IPv6/STUN tests, the audit posts, the Telegram 2FA message, and every Dart HTTP call (`HttpService`).
+Before the host uses the connection manager's pipe (`\\.\pipe\RustDesk\query_cm`) it asks who serves it
+(`GetNamedPipeServerProcessId`): the process must run as SYSTEM or as the user of the session the
+service is serving (a token SID comparison), and must be this program's image. A pipe served by any
+other account or program is treated as no connection manager at all: nothing is sent to it and nothing
+it says is read.
 
 ## Cut points in upstream files
 
@@ -197,7 +210,10 @@ IPv6/STUN tests, the audit posts, the Telegram 2FA message, and every Dart HTTP 
 `src/hbbs_http/sync.rs` (stubs), `src/server.rs` (inbound punch and relay functions and the printer
 service removed), `src/server/connection.rs` (permissions, allow-lists, the login branch, voice call,
 whiteboard, audit), `src/common.rs`, `src/auth_2fa.rs`, `src/ui.rs`, `src/ui_interface.rs`,
-`src/flutter_ffi.rs`, `src/core_main.rs`, `src/lib.rs`, `flutter/lib/utils/http_service.dart`. Search for
+`src/flutter_ffi.rs`, `src/core_main.rs`, `src/lib.rs`, `flutter/lib/utils/http_service.dart`. The
+service role is wired in at `run_service` and `launch_server` in `src/platform/windows.rs`, at
+`start_os_service` in `src/platform/macos.rs`, and the connection manager's pipe check at `connect` in
+`src/ipc.rs` (`ipc/windows.rs`, `platform/windows.rs`). Search for
 `pemma::` and `Pemma Support` to find each.
 
 ## Build and CI

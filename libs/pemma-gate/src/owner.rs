@@ -19,6 +19,21 @@ pub(crate) fn check_file(file: &File, meta: &Metadata, trust: Trust) -> Check {
     check_unix(meta, trust, "file")
 }
 
+/// The folders the session file is in, kept open while it is read and deleted.
+#[cfg(unix)]
+pub(crate) struct Pins;
+
+/// `{updater}` then `remote`, checked. Unix: their owner and write bits (renaming either needs
+/// write access to the folder above, which the same rule covers).
+#[cfg(unix)]
+pub(crate) fn pin_folders(file: &Path, trust: Trust) -> Result<Pins, &'static str> {
+    let remote = file.parent().ok_or("the session file has no folder")?;
+    let updater = remote.parent().ok_or("the session folder has no parent")?;
+    check_folder(updater, trust)?;
+    check_folder(remote, trust)?;
+    Ok(Pins)
+}
+
 #[cfg(unix)]
 pub(crate) fn check_folder(path: &Path, trust: Trust) -> Check {
     // symlink_metadata: a link in place of the folder is not a folder.
@@ -73,16 +88,42 @@ pub(crate) fn check_file(file: &File, _meta: &Metadata, trust: Trust) -> Check {
     win::check_object(handle, win::Kind::File).map_err(|why| why.for_file())
 }
 
+/// The folders the session file is in, kept open while it is read and deleted. Opened without
+/// delete sharing, so neither can be renamed or deleted while the handles are held.
 #[cfg(windows)]
-pub(crate) fn check_folder(path: &Path, trust: Trust) -> Check {
+pub(crate) struct Pins {
+    _folders: Vec<File>,
+}
+
+/// `{updater}` then `remote`: each opened by handle without following a link, held, and checked
+/// (owner and DACL) through that same handle.
+#[cfg(windows)]
+pub(crate) fn pin_folders(file: &Path, trust: Trust) -> Result<Pins, &'static str> {
+    let remote = file.parent().ok_or("the session file has no folder")?;
+    let updater = remote.parent().ok_or("the session folder has no parent")?;
+    let mut folders = Vec::with_capacity(2);
+    for path in [updater, remote] {
+        folders.push(open_checked_folder(path, trust)?);
+    }
+    Ok(Pins { _folders: folders })
+}
+
+#[cfg(windows)]
+fn open_checked_folder(path: &Path, trust: Trust) -> Result<File, &'static str> {
+    use std::os::windows::io::AsRawHandle;
+    let dir = win::open_folder(path)?;
     #[cfg(any(test, feature = "test-hooks"))]
     if trust == Trust::AnyOwner {
-        return Ok(());
+        return Ok(dir);
     }
     let _ = trust;
-    let dir = win::open_folder(path)?;
-    use std::os::windows::io::AsRawHandle;
-    win::check_object(dir.as_raw_handle() as _, win::Kind::Folder).map_err(|why| why.for_folder())
+    win::check_object(dir.as_raw_handle() as _, win::Kind::Folder).map_err(|why| why.for_folder())?;
+    Ok(dir)
+}
+
+#[cfg(windows)]
+pub(crate) fn check_folder(path: &Path, trust: Trust) -> Check {
+    open_checked_folder(path, trust).map(|_| ())
 }
 
 #[cfg(windows)]
@@ -130,13 +171,15 @@ pub(crate) mod win {
     const FOLDER_WRITE: u32 = FILE_WRITE_DATA
         | FILE_APPEND_DATA
         | FILE_DELETE_CHILD
+        | FILE_WRITE_ATTRIBUTES
+        | FILE_WRITE_EA
         | DELETE
         | WRITE_DAC
         | WRITE_OWNER
         | GENERIC_WRITE
         | GENERIC_ALL;
-    /// The same for a file, which also has its attributes and extended attributes.
-    const FILE_WRITE: u32 = FOLDER_WRITE | FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA;
+    /// The same for a file.
+    const FILE_WRITE: u32 = FOLDER_WRITE;
 
     const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
     const ACCESS_DENIED_ACE_TYPE: u8 = 1;
@@ -218,8 +261,12 @@ pub(crate) mod win {
         // BACKUP_SEMANTICS opens a directory; OPEN_REPARSE_POINT opens a link itself.
         const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
         const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        // Share read and write but not delete: while this handle is open the folder cannot be
+        // renamed or removed.
+        const FILE_SHARE_READ_WRITE: u32 = 0x1 | 0x2;
         let dir = std::fs::OpenOptions::new()
             .read(true)
+            .share_mode(FILE_SHARE_READ_WRITE)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)
             .map_err(|_| "cannot open the folder")?;

@@ -1586,6 +1586,14 @@ fn user_main_ipc_server_uid() -> ResultType<u32> {
 }
 
 pub async fn connect(ms_timeout: u64, postfix: &str) -> ResultType<ConnectionTmpl<ConnClient>> {
+    // Pemma Support: whoever serves the connection manager's pipe must be SYSTEM or the session's
+    // user, running this program; anything else is treated as no connection manager at all.
+    #[cfg(windows)]
+    if postfix == "_cm" {
+        let client = timeout(ms_timeout, Endpoint::connect(&Config::ipc_path(postfix))).await??;
+        ipc_windows::ensure_cm_server(&client)?;
+        return Ok(ConnectionTmpl::new(client));
+    }
     #[cfg(windows)]
     if is_windows_main_or_service_ipc(postfix) {
         return Ok(ConnectionTmpl::new(

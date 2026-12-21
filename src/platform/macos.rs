@@ -888,6 +888,9 @@ pub fn start_os_service() {
     if let Err(err) = crate::ipc::start("_service") {
         log::error!("Failed to start ipc_service: {}", err);
     }
+    // Pemma Support: this root daemon owns the remote screen's listener and token gate, and
+    // launches the host for the console user itself, so it knows which process to hand sessions to.
+    crate::pemma::start_unix_service(|| run_as_user(vec!["--server"]), get_active_userid);
 
     /* // mouse/keyboard works in prelogin now with launchctl asuser.
        // below can avoid multi-users logged in problem, but having its own below problem.

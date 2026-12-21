@@ -413,6 +413,24 @@ pub fn core_main() -> Option<CoreMainAction> {
                 hbb_common::allow_err!(handler.join());
             }
             return None;
+        } else if cfg!(all(unix, feature = "pemma-dev-service")) && args[0] == "--pemma-service" {
+            #[cfg(all(unix, feature = "pemma-dev-service"))]
+            {
+                crate::pemma::start_unix_service(
+                    || {
+                        Ok(Some(
+                            std::process::Command::new(std::env::current_exe()?)
+                                .arg("--server")
+                                .spawn()?,
+                        ))
+                    },
+                    || "dev".to_owned(),
+                );
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(3600));
+                }
+            }
+            return None;
         } else if args[0] == "--import-config" {
             if args.len() == 2 {
                 let filepath;

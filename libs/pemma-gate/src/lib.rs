@@ -8,9 +8,19 @@
 
 mod gate;
 mod owner;
+mod registry;
+#[cfg(unix)]
+mod link_unix;
+#[cfg(windows)]
+mod link_windows;
 
 #[cfg(any(test, feature = "test-hooks"))]
 pub use gate::GateOptions;
+pub use registry::{global_registry, HostRegistry};
+#[cfg(unix)]
+pub use link_unix::{default_socket_path, receive, HandoffError, ServiceLink, HOLD};
+#[cfg(windows)]
+pub use link_windows::{receive, HandoffError, ServiceLink, HOLD, PIPE_NAME};
 pub use gate::{
     Gate, Refused, Trust, FRAME_LEN, GATE_TIMEOUT, MAGIC, MAX_PENDING, MAX_SESSION_LIFETIME,
     TOKEN_LEN,
@@ -176,6 +186,74 @@ fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     // A panic elsewhere must not take the listener down with it.
     m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
+
+/// The service's listener: admitted connections are handed to the launched host over `link`.
+/// Never returns. The connection is held up to [`HOLD`] for a host that is being relaunched, then
+/// closed.
+pub async fn serve_in_service(listener: TcpListener, gate: Arc<Gate>, link: Arc<ServiceLink>) {
+    serve(listener, gate, move |stream, addr| {
+        let link = link.clone();
+        async move {
+            // The stream is the service's until the host has it: on failure it is dropped here,
+            // which closes the connection without a word.
+            if let Err(err) = link.deliver(stream, HOLD).await {
+                log::warn!("session from {} not handed to a host: {}", addr, err);
+            }
+        }
+    })
+    .await
+}
+
+/// Runs the service side on Unix: binds the handoff socket at `socket` (retrying while it cannot
+/// be made), then the loopback listener behind the gate. `parent_of` names the launched process's
+/// direct children as acceptable too, for a launcher that runs the host through a wrapper.
+#[cfg(unix)]
+pub async fn run_service(
+    registry: Arc<HostRegistry>,
+    socket: PathBuf,
+    parent_of: Option<fn(u32) -> Option<u32>>,
+) -> ! {
+    let link = loop {
+        match ServiceLink::bind(registry.clone(), &socket, parent_of) {
+            Ok(link) => break link,
+            Err(err) => {
+                log::error!("cannot serve the handoff socket {}: {}", socket.display(), err);
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+    };
+    let listener = bind_loopback().await;
+    serve_in_service(listener, Gate::new(session_file()), link).await;
+    loop {
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+    }
+}
+
+/// Runs the service side on Windows: creates the handoff pipe (retrying while its name is taken),
+/// then the loopback listener behind the gate.
+#[cfg(windows)]
+pub async fn run_service(registry: Arc<HostRegistry>) -> ! {
+    let link = loop {
+        match ServiceLink::bind(registry.clone(), PIPE_NAME) {
+            Ok(link) => break link,
+            Err(err) => {
+                log::error!("cannot serve the handoff pipe {}: {}", PIPE_NAME, err);
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+    };
+    let listener = bind_loopback().await;
+    serve_in_service(listener, Gate::new(session_file()), link).await;
+    loop {
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+    }
+}
+
+#[cfg(all(test, unix))]
+mod handoff_tests;
+
+#[cfg(all(test, windows))]
+mod windows_handoff_tests;
 
 #[cfg(test)]
 mod bind_tests {
