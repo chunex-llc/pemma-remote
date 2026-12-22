@@ -68,8 +68,12 @@ jobs:
           print("version", cargo)
           EOF
 
-      - name: Test the token gate
-        run: cargo test --locked -p pemma-gate
+      - name: Test the grant gate
+        # Without the `dev-key` feature (the shipped build: no key 255), then with it (key 255, the
+        # development test key the stand-in for Pemma's server signs with).
+        run: |
+          cargo test --locked -p pemma-gate
+          cargo test --locked -p pemma-gate --features dev-key
 
       - name: Test the viewer's link and transport
         # The link's every refusal, the host pin, the WebSocket stream against a stub server (bytes

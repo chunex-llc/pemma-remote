@@ -2,9 +2,9 @@
 //!
 //! RustDesk's service is the controlled side. Pemma replaces how a controller is let in: there is
 //! no ID, password, rendezvous server or relay. Pemma's agent on the PC connects to
-//! `127.0.0.1:21118` and the viewer's first bytes are a one-time session token (see
-//! `docs/pemma.md`). This crate owns that gate and nothing else, so it builds and tests on any
-//! machine.
+//! `127.0.0.1:21118`, the service sends a challenge, and the connection is let in only when
+//! Pemma's server answers with a grant, a signature of that challenge (see `docs/pemma.md`). This
+//! crate owns that gate and nothing else, so it builds and tests on any machine.
 
 mod gate;
 mod owner;
@@ -16,7 +16,7 @@ mod link_unix;
 #[cfg(windows)]
 mod link_windows;
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 pub use gate::GateOptions;
 pub use registry::{global_registry, HostRegistry};
 #[cfg(unix)]
@@ -24,11 +24,12 @@ pub use link_unix::{default_socket_path, receive, HandoffError, ServiceLink, HOL
 #[cfg(windows)]
 pub use link_windows::{receive, HandoffError, ServiceLink, HOLD, PIPE_NAME};
 pub use gate::{
-    Gate, Refused, Trust, FRAME_LEN, GATE_TIMEOUT, MAGIC, MAX_PENDING, MAX_SESSION_LIFETIME,
-    TOKEN_LEN,
+    Gate, Refused, CHALLENGE_LEN, CHALLENGE_MAGIC, GRANT_LEN, GRANT_MAGIC, GRANT_TIMEOUT,
+    MAX_PENDING, NONCE_LEN, SIGNATURE_LEN, SIGNED_TEXT,
 };
 
 use std::net::{Ipv4Addr, SocketAddr};
+#[cfg(unix)]
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -37,30 +38,6 @@ use tokio::net::{TcpListener, TcpStream};
 
 /// The one address the host listens on. Loopback only: the agent on this PC is the only peer.
 pub const LISTEN_ADDR: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), 21118);
-
-/// `{updater}\remote` of the pipe protocol (section 8.5), the only place that path is written down.
-/// The file inside is [`SESSION_FILE`].
-pub fn session_dir() -> PathBuf {
-    #[cfg(windows)]
-    {
-        // FOLDERID_ProgramData, asked of the shell rather than read from the environment.
-        let base = owner::win::program_data().unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-        base.join("PemmaSupportUpdate").join("remote")
-    }
-    #[cfg(not(windows))]
-    {
-        // macOS (and Linux, where only the tests run) use the macOS layout of the contract.
-        PathBuf::from("/Library/Application Support/Pemma Support/updater/remote")
-    }
-}
-
-/// Name of the session file inside [`session_dir`].
-pub const SESSION_FILE: &str = "session.json";
-
-/// The session file of this PC.
-pub fn session_file() -> PathBuf {
-    session_dir().join(SESSION_FILE)
-}
 
 /// Binds [`LISTEN_ADDR`], retrying every second until it is free (a restarting service's old
 /// process may still hold it for a moment). Never binds any other address.
@@ -127,7 +104,7 @@ fn bind_at(addr: SocketAddr) -> std::io::Result<TcpListener> {
 
 /// Accepts connections on `listener` forever. Each one is checked by `gate` in its own task, so a
 /// silent client holds only itself; `on_admitted` gets the ones that passed, with the token
-/// frame consumed and nothing else read.
+/// grant consumed and nothing else read.
 ///
 /// At most [`Gate::max_pending`] connections wait at the gate. When that many are waiting, the
 /// oldest is dropped to take the newest, so a local loop opening silent connections cannot keep
@@ -286,7 +263,7 @@ pub async fn run_service(
         move || ServiceLink::bind(registry.clone(), &socket, parent_of),
         Duration::from_secs(1),
     ));
-    serve_in_service(listener, Gate::new(session_file()), slot).await;
+    serve_in_service(listener, Gate::new(), slot).await;
     loop {
         tokio::time::sleep(Duration::from_secs(3600)).await;
     }
@@ -304,7 +281,7 @@ pub async fn run_service(registry: Arc<HostRegistry>) -> ! {
         move || ServiceLink::bind(registry.clone(), PIPE_NAME),
         Duration::from_secs(1),
     ));
-    serve_in_service(listener, Gate::new(session_file()), slot).await;
+    serve_in_service(listener, Gate::new(), slot).await;
     loop {
         tokio::time::sleep(Duration::from_secs(3600)).await;
     }
@@ -325,38 +302,16 @@ mod slot_tests {
 
     #[tokio::test]
     async fn the_listener_stays_bound_when_the_endpoint_cannot_be_made() {
-        // The endpoint is never made: a real token is admitted, then dropped after the hold,
-        // not answered; and the port stays held the whole time, so nobody else can take it.
-        use sha2::{Digest, Sha256};
-        let dir = tempfile::tempdir().unwrap();
-        let folder = dir.path().join("updater").join("remote");
-        std::fs::create_dir_all(&folder).unwrap();
-        let token = [0x33u8; TOKEN_LEN];
-        let hash: String = Sha256::digest(token).iter().map(|b| format!("{:02x}", b)).collect();
-        let expires = chrono::DateTime::<chrono::Utc>::from(
-            std::time::SystemTime::now() + Duration::from_secs(300),
-        )
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        let path = folder.join("session.json");
-        std::fs::write(
-            &path,
-            format!(r#"{{"sessionId":"rs_t","tokenSha256":"{hash}","expiresAt":"{expires}"}}"#),
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        }
+        // The endpoint is never made: a real grant is admitted, then the connection is dropped
+        // after the hold, not answered; and the port stays held the whole time, so nobody else can
+        // take it.
         let listener = bind_at("127.0.0.1:0".parse().unwrap()).unwrap();
         let addr = listener.local_addr().unwrap();
-        let gate = Gate::with_options(
-            path.clone(),
-            GateOptions {
-                trust: Trust::current_user_for_tests(),
-                ..GateOptions::default()
-            },
-        );
+        let gate = Gate::with_options(GateOptions {
+            timeout: GRANT_TIMEOUT,
+            max_pending: MAX_PENDING,
+            keys: vec![(7, crate::gate::tests::public_key(&crate::gate::tests::SEED_A))],
+        });
         tokio::spawn(serve_in_service_holding(
             listener,
             gate,
@@ -365,16 +320,18 @@ mod slot_tests {
         ));
         assert!(bind_at(addr).is_err(), "the port is held while the endpoint is down");
         let mut client = TcpStream::connect(addr).await.unwrap();
-        let mut frame = MAGIC.to_vec();
-        frame.extend_from_slice(&token);
-        client.write_all(&frame).await.unwrap();
+        let mut challenge = [0u8; CHALLENGE_LEN];
+        client.read_exact(&mut challenge).await.unwrap();
+        client
+            .write_all(&crate::gate::tests::grant(&crate::gate::tests::SEED_A, 7, &challenge))
+            .await
+            .unwrap();
         let mut buf = Vec::new();
         let n = tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut buf))
             .await
             .expect("closed once the hold is over")
             .unwrap_or(0);
         assert_eq!(n, 0, "closed without a word");
-        assert!(!path.exists(), "the gate had admitted it: the token is spent");
         assert!(bind_at(addr).is_err(), "still held");
     }
 

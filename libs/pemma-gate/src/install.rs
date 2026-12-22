@@ -3,13 +3,12 @@
 //!
 //! The program is one file. To run, it unpacks its application (Flutter engine, DLLs, assets) into a
 //! folder. For anything privileged, that folder must be one only SYSTEM and Administrators can
-//! write, created with a protected DACL, and it is checked again, with the same owner and DACL rule
-//! as the session file's folders, before anything is run from it. A per-user or world-writable
+//! write, created with a protected DACL, and it is checked again, by owner and DACL, before anything
+//! is run from it. A per-user or world-writable
 //! temp folder would let any user replace what the SYSTEM service loads.
 
 use std::path::{Path, PathBuf};
 
-use crate::gate::Trust;
 use crate::owner;
 
 /// The name of the Windows service (and the name its program registers with).
@@ -75,7 +74,7 @@ pub fn running_elevated() -> bool {
 /// Whether one folder (not the one above it) is a plain folder SYSTEM or Administrators own that
 /// no other account can change.
 pub fn folder_is_protected(dir: &Path) -> bool {
-    owner::check_folder(dir, Trust::System).is_ok()
+    owner::check_folder(dir).is_ok()
 }
 
 /// Moves a folder this program cannot trust out of the way, to a name beside it that nothing runs
@@ -134,10 +133,10 @@ pub fn check_viewer_program(path: &Path) -> Result<(), String> {
 /// Administrators that no other account can change. Checks `dir` and the folder it is in.
 /// (Unix: root-owned and not writable by group or others.)
 pub fn check_install_folder(dir: &Path) -> Result<(), String> {
-    owner::check_folder(dir, Trust::System)
+    owner::check_folder(dir)
         .map_err(|why| format!("{}: {}", dir.display(), why))?;
     if let Some(parent) = dir.parent() {
-        owner::check_folder(parent, Trust::System)
+        owner::check_folder(parent)
             .map_err(|why| format!("{}: {}", parent.display(), why))?;
     }
     Ok(())
@@ -152,7 +151,7 @@ pub fn check_install_file(path: &Path) -> Result<(), String> {
     if !meta.is_file() {
         return Err(format!("{}: not a plain file", path.display()));
     }
-    owner::check_file(&file, &meta, Trust::System)
+    owner::check_file(&file, &meta)
         .map_err(|why| format!("{}: {}", path.display(), why))
 }
 

@@ -5933,14 +5933,12 @@ dependencies = [
 name = "pemma-gate"
 version = "0.1.0"
 dependencies = [
- "chrono",
+ "base64 0.22.1",
+ "getrandom 0.2.15",
  "libc",
  "log",
- "serde 1.0.228",
- "serde_json 1.0.118",
- "sha2",
  "socket2 0.5.10",
- "subtle",
+ "sodiumoxide",
  "tempfile",
  "tokio",
  "winapi 0.3.9",
@@ -5953,7 +5951,9 @@ dependencies = [
  "futures-util",
  "log",
  "native-tls",
+ "pemma-gate",
  "socket2 0.5.10",
+ "sodiumoxide",
  "tokio",
  "tokio-tungstenite",
  "winapi 0.3.9",

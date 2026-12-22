@@ -1,60 +1,36 @@
-//! Who owns `session.json` and its folder.
+//! Who owns a folder or a file the privileged program trusts: the install folder and what is in it.
 //!
-//! The file is believed because the updater service wrote it. If a standard user could create
-//! the folder (it is missing, or made with inherited ProgramData permissions) and write their own
-//! file there, the gate would admit them, so the owner of the open file and of its folder must be
-//! a trusted account.
+//! If a standard user could create the folder (it is missing, or made with inherited ProgramData
+//! permissions) or write a file in it, they could have their own program run as SYSTEM, so the
+//! owner of the open file and of its folder must be a trusted account: SYSTEM or Administrators
+//! on Windows, root on Unix (and neither writable by group or others there).
 
 use std::fs::{File, Metadata};
 use std::path::Path;
-
-use crate::gate::Trust;
 
 /// `why` is a short reason for the log.
 pub(crate) type Check = Result<(), &'static str>;
 
 #[cfg(unix)]
-pub(crate) fn check_file(file: &File, meta: &Metadata, trust: Trust) -> Check {
+pub(crate) fn check_file(file: &File, meta: &Metadata) -> Check {
     let _ = file;
-    check_unix(meta, trust, "file")
-}
-
-/// The folders the session file is in, kept open while it is read and deleted.
-#[cfg(unix)]
-pub(crate) struct Pins;
-
-/// `{updater}` then `remote`, checked. Unix: their owner and write bits (renaming either needs
-/// write access to the folder above, which the same rule covers).
-#[cfg(unix)]
-pub(crate) fn pin_folders(file: &Path, trust: Trust) -> Result<Pins, &'static str> {
-    let remote = file.parent().ok_or("the session file has no folder")?;
-    let updater = remote.parent().ok_or("the session folder has no parent")?;
-    check_folder(updater, trust)?;
-    check_folder(remote, trust)?;
-    Ok(Pins)
+    check_unix(meta, "file")
 }
 
 #[cfg(unix)]
-pub(crate) fn check_folder(path: &Path, trust: Trust) -> Check {
+pub(crate) fn check_folder(path: &Path) -> Check {
     // symlink_metadata: a link in place of the folder is not a folder.
     let meta = std::fs::symlink_metadata(path).map_err(|_| "cannot stat the folder")?;
     if !meta.is_dir() {
         return Err("the folder is not a plain folder");
     }
-    check_unix(&meta, trust, "folder")
+    check_unix(&meta, "folder")
 }
 
 #[cfg(unix)]
-fn check_unix(meta: &Metadata, trust: Trust, what: &'static str) -> Check {
+fn check_unix(meta: &Metadata, what: &'static str) -> Check {
     use std::os::unix::fs::MetadataExt;
-    let wanted = match trust {
-        Trust::System => 0,
-        #[cfg(any(test, feature = "test-hooks"))]
-        Trust::Uid(uid) => uid,
-        #[cfg(any(test, feature = "test-hooks"))]
-        Trust::AnyOwner => return Ok(()),
-    };
-    if meta.uid() != wanted {
+    if meta.uid() != 0 {
         return Err(match what {
             "file" => "the file is not owned by a trusted account",
             _ => "the folder is not owned by a trusted account",
@@ -71,13 +47,8 @@ fn check_unix(meta: &Metadata, trust: Trust, what: &'static str) -> Check {
 }
 
 #[cfg(windows)]
-pub(crate) fn check_file(file: &File, _meta: &Metadata, trust: Trust) -> Check {
+pub(crate) fn check_file(file: &File, _meta: &Metadata) -> Check {
     use std::os::windows::io::AsRawHandle;
-    #[cfg(any(test, feature = "test-hooks"))]
-    if trust == Trust::AnyOwner {
-        return Ok(());
-    }
-    let _ = trust;
     let handle = file.as_raw_handle() as _;
     // A hard link puts the same file under a name in a folder its writer controls.
     match win::link_count(handle) {
@@ -88,42 +59,17 @@ pub(crate) fn check_file(file: &File, _meta: &Metadata, trust: Trust) -> Check {
     win::check_object(handle, win::Kind::File).map_err(|why| why.for_file())
 }
 
-/// The folders the session file is in, kept open while it is read and deleted. Opened without
-/// delete sharing, so neither can be renamed or deleted while the handles are held.
 #[cfg(windows)]
-pub(crate) struct Pins {
-    _folders: Vec<File>,
-}
-
-/// `{updater}` then `remote`: each opened by handle without following a link, held, and checked
-/// (owner and DACL) through that same handle.
-#[cfg(windows)]
-pub(crate) fn pin_folders(file: &Path, trust: Trust) -> Result<Pins, &'static str> {
-    let remote = file.parent().ok_or("the session file has no folder")?;
-    let updater = remote.parent().ok_or("the session folder has no parent")?;
-    let mut folders = Vec::with_capacity(2);
-    for path in [updater, remote] {
-        folders.push(open_checked_folder(path, trust)?);
-    }
-    Ok(Pins { _folders: folders })
-}
-
-#[cfg(windows)]
-fn open_checked_folder(path: &Path, trust: Trust) -> Result<File, &'static str> {
+fn open_checked_folder(path: &Path) -> Result<File, &'static str> {
     use std::os::windows::io::AsRawHandle;
     let dir = win::open_folder(path)?;
-    #[cfg(any(test, feature = "test-hooks"))]
-    if trust == Trust::AnyOwner {
-        return Ok(dir);
-    }
-    let _ = trust;
     win::check_object(dir.as_raw_handle() as _, win::Kind::Folder).map_err(|why| why.for_folder())?;
     Ok(dir)
 }
 
 #[cfg(windows)]
-pub(crate) fn check_folder(path: &Path, trust: Trust) -> Check {
-    open_checked_folder(path, trust).map(|_| ())
+pub(crate) fn check_folder(path: &Path) -> Check {
+    open_checked_folder(path).map(|_| ())
 }
 
 /// A folder only the current user, SYSTEM and Administrators can change (Windows).
@@ -779,3 +725,6 @@ pub(crate) mod win {
         path
     }
 }
+
+#[cfg(all(test, windows))]
+mod windows_tests;

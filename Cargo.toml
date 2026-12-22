@@ -49,7 +49,7 @@ screencapturekit = ["cpal/screencapturekit"]
 # Pemma Support, for testing only: `--pemma-service` runs the service role on Linux, launching
 # `--server` as its child, so the listener, gate and handoff can be exercised on a Linux box.
 # Not enabled in any build that ships.
-pemma-dev-service = []
+pemma-dev-service = ["pemma-gate/dev-key"]
 # Test builds of the staff viewer: allows `localhost` as the server over plain WebSocket. Off in every
 # shipped build.
 pemma-dev-viewer = ["pemma-viewer/dev"]

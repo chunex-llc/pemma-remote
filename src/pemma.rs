@@ -1,8 +1,8 @@
 //! Pemma Support: how the host takes a controller.
 //!
 //! Everything RustDesk does to find, introduce and authorise a controller is replaced by one
-//! rule: a connection to `127.0.0.1:21118` whose first bytes are the session token Pemma wrote
-//! to `session.json` (the `pemma-gate` crate, `docs/pemma.md`). After that gate the session has the
+//! rule: a connection to `127.0.0.1:21118` is let in only when Pemma's server signs the challenge
+//! the service sends on it, a grant (the `pemma-gate` crate, `docs/pemma.md`). After that gate the session has the
 //! rights of a fully authorised controller of an installed service, minus the features below.
 //!
 //! This file is the whole of Pemma's policy inside RustDesk; the cut points elsewhere call it.
@@ -285,7 +285,7 @@ pub fn installed_location() -> Option<(String, String)> {
 }
 
 /// Runs the host (the per-session `--server` process): it listens for nothing. The long-lived
-/// privileged service owns the one listener and the token gate, and hands each admitted
+/// privileged service owns the one listener and the grant gate, and hands each admitted
 /// connection to this process, the host it launched; this side takes the socket and carries on
 /// with RustDesk's connection handling exactly as for a connection it had accepted itself.
 pub async fn run() -> ! {
@@ -320,7 +320,7 @@ fn is_the_service(pid: u32) -> bool {
 }
 
 /// Starts the service's side on Windows (called by the service once it is running): the one
-/// listener behind the token gate, bound once with the exclusive bind and never released while
+/// listener behind the grant gate, bound once with the exclusive bind and never released while
 /// the service lives, and the handoff pipe to the host it launches.
 #[cfg(windows)]
 pub fn start_service() {
@@ -528,7 +528,7 @@ fn parent_pid(pid: u32) -> Option<u32> {
     after_comm.split_whitespace().nth(1)?.parse().ok()
 }
 
-/// A peer that passed the gate. The token was the authorisation, so RustDesk's own handshake runs
+/// A peer that passed the gate. The grant was the authorisation, so RustDesk's own handshake runs
 /// unsecured (`secure = false`, as for RustDesk's direct IP access): the peer is the agent on
 /// this PC, and Pemma's tunnel carries the bytes.
 async fn admitted(server: ServerPtr, stream: hbb_common::tokio::net::TcpStream, addr: std::net::SocketAddr) {
@@ -744,7 +744,7 @@ pub fn no_outside_network<T>() -> hbb_common::ResultType<T> {
     hbb_common::bail!("Pemma Support makes no outside connections")
 }
 
-/// The token gate is the whole authorisation: no ID, password, accept prompt, 2FA, trusted device,
+/// The grant gate is the whole authorisation: no ID, password, accept prompt, 2FA, trusted device,
 /// IP or ID allow-list. The login code checks this where it would ask for any of those.
 pub const GATE_IS_AUTHORISATION: bool = true;
 
