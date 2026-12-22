@@ -653,8 +653,9 @@ and what became of it:
   are dropped. The overwrite question in the file transfer window is the host answering a transfer the
   staff member started, and stays. Text from the host that is shown as text (the host's name, the names of
   its monitors, files, the terminal's output) is not a dialog; the name in the title is cleaned.
-- (b) *Clipboard:* text only with "Share clipboard" on, enforced in the program and for the terminal's
-  OSC 52 in Dart (above); files never. *Disk:* only the file transfer window's own jobs, which the host
+- (b) *Clipboard:* only with "Share clipboard" on, enforced in the program and for the terminal's
+  OSC 52 in Dart (above). While it is on, whatever is copied crosses in both directions: text, rich
+  text and images. Copying files across is not offered; files go through the file transfer window. *Disk:* only the file transfer window's own jobs, which the host
   can answer but not start (a response for a job the staff member did not start finds no job and is
   ignored; `FileAction::Send` is dropped; a screenshot answer is dropped). No peer record is written, and
   nothing the host says is saved as an option (the terminal's "persistent sessions" list no longer

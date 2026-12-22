@@ -277,7 +277,7 @@ pub fn incoming_verdict(id: &str, kind: StreamKind, message: &base::message_prot
         | Some(Union::CursorData(_))
         | Some(Union::CursorId(_))
         | Some(Union::CursorPosition(_)) => kind == StreamKind::Remote,
-        // The clipboard is the staff member's to share, and only text.
+        // The clipboard is the staff member's to share: every format while shared, none otherwise.
         Some(Union::Clipboard(_)) | Some(Union::MultiClipboards(_)) => {
             kind == StreamKind::Remote && text_clipboard_allowed(id)
         }
@@ -614,7 +614,7 @@ mod tests {
         assert_eq!(verdict(StreamKind::Terminal, &confirm), Verdict::Drop);
         assert_eq!(verdict(StreamKind::Other, &video), Verdict::Drop);
         assert_eq!(verdict(StreamKind::Other, &m(|x| x.set_login_response(LoginResponse::new()))), Verdict::Allow);
-        // Clipboard text only on a remote stream, and only while shared.
+        // The clipboard only on a remote stream, and only while shared.
         let text = m(|x| x.set_clipboard(Clipboard::new()));
         assert_eq!(verdict(StreamKind::Remote, &text), Verdict::Drop);
         set_clipboard_shared(id, true);
