@@ -422,6 +422,31 @@ fn key_1_is_the_published_key() {
     assert_eq!(builtin_key(1).unwrap().to_vec(), published);
 }
 
+/// A known answer for key 1, made by Google Cloud KMS (`grant-1`, the real key): the signature of
+/// `pemma-remote-grant-v1`, a zero byte and the 32 bytes 0x00..=0x1f. A signature over a fixed
+/// challenge is not a secret and opens nothing: the service never sends that challenge (each one is
+/// random), and this calls the check directly, with no way in the shipped code to fix a challenge.
+#[test]
+fn key_1_accepts_a_signature_google_cloud_kms_made() {
+    const SIGNATURE: &str = "275fbbc438f1aaa2d85d137257733d7658db28e96b72016819276bae6d08fcb4\
+                             a43e74c0ce4f4f1fe6216b83ae6101bb1341012bc480831ce452e0eafcdef907";
+    let signature: Vec<u8> = (0..SIGNATURE.len() / 2)
+        .map(|i| u8::from_str_radix(&SIGNATURE[2 * i..2 * i + 2], 16).unwrap())
+        .collect();
+    assert_eq!(signature.len(), SIGNATURE_LEN);
+    let key = builtin_key(1).unwrap();
+    let nonce: Vec<u8> = (0u8..32).collect();
+    assert!(verify(&key, &nonce, &signature), "the real signature verifies under key 1");
+    for byte in [0, 17, 31] {
+        let mut other = nonce.clone();
+        other[byte] ^= 1;
+        assert!(!verify(&key, &other, &signature), "not for a challenge changed at byte {}", byte);
+    }
+    let mut bad = signature.clone();
+    bad[63] ^= 1;
+    assert!(!verify(&key, &nonce, &bad));
+}
+
 #[tokio::test]
 async fn the_built_in_gate_refuses_a_grant_it_did_not_sign_under_key_1() {
     let gate = Gate::new();

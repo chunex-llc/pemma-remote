@@ -103,8 +103,8 @@ fn bind_at(addr: SocketAddr) -> std::io::Result<TcpListener> {
 }
 
 /// Accepts connections on `listener` forever. Each one is checked by `gate` in its own task, so a
-/// silent client holds only itself; `on_admitted` gets the ones that passed, with the token
-/// grant consumed and nothing else read.
+/// silent client holds only itself; `on_admitted` gets the ones that passed, with the grant
+/// consumed and nothing else read.
 ///
 /// At most [`Gate::max_pending`] connections wait at the gate. When that many are waiting, the
 /// oldest is dropped to take the newest, so a local loop opening silent connections cannot keep

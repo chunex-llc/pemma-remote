@@ -88,12 +88,11 @@ that the process serving that connection is the Pemma Support remote service run
    `WTSEnumerateProcessesEx` (level 1, `pUserSid`) instead;
 5. only then carry the stream. If anything differs, close the connection and answer `502` `refused`.
 
-A grant is not a secret, but it is worth one connection to the real service: it opens the connection
-whose challenge it signs. A standard user's program that listens on the port while the service is not
-could show Pemma's staff a screen that is not the PC's, or could connect to the real service, pass that
-service's challenge on to Pemma's server as its own, and use the grant it gets back to get in as Pemma.
-The check is what stops both: **the agent must make it on every connection, every time.** The port is
-free for a moment across a service restart (see above). On macOS the owning process's uid must be 0.
+A grant is not a secret and opens nothing but the connection whose challenge it signs. What the check
+guards against is another program on the port: a standard user's program can listen on it while the
+service is not (across a service restart the port is free for a moment, see above) and show Pemma's
+staff a screen that is not the PC's. So **the agent must make the check on every connection, every
+time.** On macOS the owning process's uid must be 0.
 
 ## The challenge and the grant
 
@@ -129,6 +128,13 @@ refuses a non-canonical signature and a small-order point, so the check is stric
 | `255` | the public half of a fixed test key | **only a build with `pemma-gate`'s `dev-key` feature**, which the host's `pemma-dev-service` feature turns on and no shipped build does. The private half is a test fixture, public on purpose (seed `[0x55; 32]`, in the tests and in the stand-in for Pemma's server), and signs nothing real. A test proves a build without the feature has no key 255 (nor any key but `1`). |
 
 A new key number is added in a release before Pemma signs anything with it, so a key can be replaced.
+
+**A known answer for key 1.** Google Cloud KMS (`grant-1`, the real key) signed the 54 bytes
+`pemma-remote-grant-v1`, a zero byte and the 32 bytes `00 01 02 … 1f`; the signature, in hex, is
+`275fbbc438f1aaa2d85d137257733d7658db28e96b72016819276bae6d08fcb4a43e74c0ce4f4f1fe6216b83ae6101bb1341012bc480831ce452e0eafcdef907`.
+A test in every build checks that the built-in key 1 accepts it for that challenge and refuses it for the
+challenge with one byte changed. It is not a secret and opens nothing, because the service never sends
+that challenge (each one is random).
 
 **What refuses a connection.** A grant that is short (the connection closes or goes silent: the peer
 has the 10 seconds to finish it), late, begins with anything but `PMG1`, names a key number the program
@@ -534,14 +540,24 @@ The viewer reaches the salon PC only through Pemma. The contract, which Pemma's 
    challenge itself**: it reads the 36-byte challenge the service sends, signs it, and sends the 69-byte
    grant (see "The challenge and the grant") before it carries a byte of the viewer's. The viewer never
    sees a challenge or a grant.
-4. Close codes (or the HTTP status of a refused upgrade) the viewer shows as plain sentences:
-   - `4401` (HTTP 401, 403): "This link is no longer valid. Start Remote in again from Pemma."
-   - `4404` (HTTP 404), and a normal close (1000, 1001): "The session has ended."
-   - `4409` (HTTP 409): "The salon PC is not connected."
-   - `4429` (HTTP 429): "Too many connections for this session."
-   - `1011`, any network error, any other code or HTTP status, a TLS failure: "Could not reach Pemma."
-   - a protocol error (a text message, a missing subprotocol, 1002 and the like): "Pemma sent something
-     this viewer does not understand. Start Remote in again from Pemma."
+4. **What Pemma's server sends** (the pipe protocol's section 9, "Refusals"): before a stream is let in,
+   an HTTP status on the upgrade, never `101`: `401` (no or wrong bearer), `404` (no such session, or it
+   has ended) or `429` (too many: at most 8 streams at once for a session). After `101`, `4409` for a
+   stream whose PC is offline, refuses the `CONNECT` or sends no challenge, and for one whose PC ends the
+   connection later: the session and its other streams stay. `1000` and `4404` mean the session itself
+   has ended. A server that is restarting closes with `1012`, and the viewer may reconnect.
+   **What the viewer understands**, as plain sentences, is wider than what the server sends: it takes
+   `4401` and `4429` as close codes and `403` and `409` as statuses too, and treats each as its
+   counterpart. Close codes (or the HTTP status of a refused upgrade):
+   - `401`, `403`, `4401`: "This link is no longer valid. Start Remote in again from Pemma."
+   - `404`, `4404`, a normal close (`1000`, `1001`): "The session has ended."
+   - `409`, `4409`: "The salon PC is not connected."
+   - `429`, `4429`: "Too many connections for this session."
+   - `1012`, `1011`, any network error, any other code or HTTP status, a TLS failure: "Could not reach
+     Pemma." So a restarting server's `1012` shows that sentence, and only if the client core has not
+     opened a fresh stream within 3 seconds (below); the viewer never reconnects on its own.
+   - a protocol error (a text message, a missing subprotocol, `1002`, `1003`, `1007` to `1010`): "Pemma
+     sent something this viewer does not understand. Start Remote in again from Pemma."
 
 **How it is wired** (`libs/pemma-viewer`, `src/pemma_viewer.rs`, one hook in `src/client.rs`): the
 client core's connect function, for a peer that is a session of this viewer, asks the viewer for a
@@ -554,10 +570,11 @@ goes to the client core, the other is pumped to and from the WebSocket. Each new
 its own stream.
 
 **When a stream ends.** Closing the window ends every stream. A stream that ends for a reason that
-cannot be retried (4401, 4404, a normal close, a protocol error) ends the session at once, whichever
-stream it was, and no more are opened. The main stream ending for another reason (the salon PC not
-connected, network) leaves the core 3 seconds to reconnect on a fresh stream; if it has not, the
-window says why. The viewer itself never retries a stream.
+cannot be retried (the link no longer valid: `401`, `403`, `4401`; the session ended: `404`, `4404`, a
+normal close; a protocol error) ends the session at once, whichever stream it was, and no more are
+opened. The main stream ending for another reason (the salon PC not connected, too many streams,
+`1012`, network) leaves the core 3 seconds to reconnect on a fresh stream; if it has not, the window
+says why. Another stream (file transfer, terminal) ending for one of those reasons ends only itself. The viewer itself never retries a stream.
 
 **No other network.** In viewer mode the program opens no connection, lookup or listener other than
 these streams (the host's rules apply: `NO_OUTSIDE_NETWORK`). The mode also removes the macOS listener
@@ -672,9 +689,10 @@ and what became of it:
 
 Where the contract could be read two ways, this is the reading taken: `server` is exactly
 `remotesupport.pemma.com` (a build made with `pemma-dev-server` also accepts `pipe.pemma.ai`; no name
-under any other domain, and no other subdomain); a trailing slash after `view` is tolerated and nothing else is; the host name is compared case-insensitively; an HTTP 401 or 403
-before the upgrade is the same as `4401` (and 404, 409, 429 likewise); a normal close from Pemma (1000,
-1001) is "The session has ended"; a key must be canonical base64url; the `Authorization` header and the
+under any other domain, and no other subdomain); a trailing slash after `view` is tolerated and nothing else is; the host name is compared case-insensitively; the server sends
+only section 9's refusals (HTTP 401, 404, 429 before the upgrade; `4409`, `4404`, `1000`, `1012` after it),
+and the viewer also takes `4401` and `4429` as close codes and HTTP 403 and 409 as statuses, each as its
+counterpart; a normal close from Pemma (1000, 1001) is "The session has ended"; a key must be canonical base64url; the `Authorization` header and the
 subprotocol are sent on every stream, and a server that does not echo the subprotocol is a protocol error.
 
 ### What Pemma's server must do
@@ -695,8 +713,14 @@ The viewer is built on these; the server is built to them.
   link is no longer valid". (The window is the server's to set; 120 seconds is the recommendation.) The `Pemma-Remote-Credential` it returns is 256 random bits,
   valid for the session, **tied to the session id in the path** (it opens no other session's streams),
   **revoked at its end**.
-- A low limit on concurrent streams for a session (close `4429`), and rate limits on upgrades and on
+- A low limit on concurrent streams for a session (at most 8 at once), and rate limits on upgrades and on
   failed bearers.
+- **Refusals.** Before a stream is let in, refuse the upgrade with an HTTP status and never answer `101`:
+  `401` (no or wrong bearer), `404` (no such session, or it has ended) or `429` (too many: at most 8
+  streams at once for a session). After `101`, a stream whose PC is offline, refuses the `CONNECT` or
+  sends no challenge is closed with `4409`, and so is a stream whose PC ends the connection later: the
+  session and its other streams stay. `1000` and `4404` mean the session itself has ended. A server that
+  is restarting closes with `1012`, and the viewer may reconnect (see "When a stream ends").
 - **Never log** the `Authorization` header, the link key, the credential or a grant, and never put them in a URL
   (the key is in the link the browser opens, which is why it is single-use).
 - **Never give the viewer the challenge or a grant.** For each stream, Pemma's server opens a `CONNECT`

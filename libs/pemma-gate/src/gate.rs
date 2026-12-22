@@ -163,14 +163,19 @@ impl Gate {
         }
         let number = grant[GRANT_MAGIC.len()];
         let public = self.key(number).ok_or(Refused::UnknownKey(number))?;
-        let signature = Signature::from_bytes(&grant[GRANT_MAGIC.len() + 1..])
-            .map_err(|_| Refused::BadSignature)?;
-        let public = PublicKey::from_slice(&public).ok_or(Refused::BadSignature)?;
-        if verify_detached(&signature, &signed_bytes(&challenge[CHALLENGE_MAGIC.len()..]), &public) {
+        if verify(&public, &challenge[CHALLENGE_MAGIC.len()..], &grant[GRANT_MAGIC.len() + 1..]) {
             Ok(())
         } else {
             Err(Refused::BadSignature)
         }
+    }
+}
+
+/// Whether `signature` is `public`'s Ed25519 signature of the 54 signed bytes for `nonce`.
+fn verify(public: &[u8; 32], nonce: &[u8], signature: &[u8]) -> bool {
+    match (Signature::from_bytes(signature), PublicKey::from_slice(public)) {
+        (Ok(signature), Some(public)) => verify_detached(&signature, &signed_bytes(nonce), &public),
+        _ => false,
     }
 }
 

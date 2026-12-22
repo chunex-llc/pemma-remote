@@ -14,23 +14,33 @@ pub(crate) type Check = Result<(), &'static str>;
 #[cfg(unix)]
 pub(crate) fn check_file(file: &File, meta: &Metadata) -> Check {
     let _ = file;
-    check_unix(meta, "file")
+    check_unix(meta, "file", TRUSTED_UID)
 }
+
+/// The one account whose ownership is believed on Unix.
+#[cfg(unix)]
+const TRUSTED_UID: u32 = 0;
 
 #[cfg(unix)]
 pub(crate) fn check_folder(path: &Path) -> Check {
+    check_folder_owned_by(path, TRUSTED_UID)
+}
+
+/// `check_folder` for a given owner; the tests, which cannot run as root, name their own user.
+#[cfg(unix)]
+fn check_folder_owned_by(path: &Path, uid: u32) -> Check {
     // symlink_metadata: a link in place of the folder is not a folder.
     let meta = std::fs::symlink_metadata(path).map_err(|_| "cannot stat the folder")?;
     if !meta.is_dir() {
         return Err("the folder is not a plain folder");
     }
-    check_unix(&meta, "folder")
+    check_unix(&meta, "folder", uid)
 }
 
 #[cfg(unix)]
-fn check_unix(meta: &Metadata, what: &'static str) -> Check {
+fn check_unix(meta: &Metadata, what: &'static str, uid: u32) -> Check {
     use std::os::unix::fs::MetadataExt;
-    if meta.uid() != 0 {
+    if meta.uid() != uid {
         return Err(match what {
             "file" => "the file is not owned by a trusted account",
             _ => "the folder is not owned by a trusted account",
@@ -725,6 +735,9 @@ pub(crate) mod win {
         path
     }
 }
+
+#[cfg(all(test, unix))]
+mod unix_tests;
 
 #[cfg(all(test, windows))]
 mod windows_tests;
