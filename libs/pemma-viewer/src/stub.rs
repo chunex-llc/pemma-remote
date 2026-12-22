@@ -17,6 +17,24 @@ use tokio_tungstenite::tungstenite::{
 
 use crate::stream::{CREDENTIAL_HEADER, SUBPROTOCOL};
 
+/// The private half of key 255, which a host built with `pemma-gate`'s `dev-key` feature accepts. A
+/// TEST FIXTURE, public on purpose, that signs nothing real; the same seed is in the gate's tests.
+const DEV_KEY_SEED: [u8; 32] = [0x55; 32];
+
+/// The grant that answers `challenge` (`PMC1` and 32 bytes): `PMG1`, key number 255 and the
+/// Ed25519 signature of `pemma-remote-grant-v1`, a zero byte and the 32 bytes.
+fn dev_grant(challenge: &[u8; 36]) -> Vec<u8> {
+    use sodiumoxide::crypto::sign::ed25519::{keypair_from_seed, sign_detached, Seed};
+    let mut message = b"pemma-remote-grant-v1".to_vec();
+    message.push(0);
+    message.extend_from_slice(&challenge[4..]);
+    let (_, secret) = keypair_from_seed(&Seed(DEV_KEY_SEED));
+    let mut grant = b"PMG1".to_vec();
+    grant.push(255);
+    grant.extend_from_slice(&sign_detached(&message, &secret).to_bytes());
+    grant
+}
+
 /// The credential the stub returns on the first stream (43 characters, the last one canonical).
 pub const STUB_CREDENTIAL: &str = "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCA";
 
@@ -44,8 +62,9 @@ pub enum Script {
     /// Upgrades without the credential header (a protocol error for the first stream).
     NoCredential,
     /// What Pemma's server does: connects to this address (the salon PC's `127.0.0.1:21118`),
-    /// sends `PMT1` and the 32 token bytes, then carries bytes both ways.
-    ToHost { addr: SocketAddr, token: [u8; 32] },
+    /// reads the 36-byte challenge, signs it with the development key 255 and sends the grant,
+    /// then carries bytes both ways.
+    ToHost { addr: SocketAddr },
 }
 
 #[derive(Clone, Debug, Default)]
@@ -170,16 +189,21 @@ async fn serve(socket: TcpStream, script: Script, seen: Arc<Mutex<Vec<Seen>>>, s
                 }
             }
         }
-        Script::ToHost { addr, token } => {
+        Script::ToHost { addr } => {
             let Ok(mut host) = TcpStream::connect(addr).await else {
                 let _ = ws
                     .close(Some(CloseFrame { code: CloseCode::from(4409), reason: "".into() }))
                     .await;
                 return;
             };
-            let mut frame = b"PMT1".to_vec();
-            frame.extend_from_slice(&token);
-            if host.write_all(&frame).await.is_err() {
+            let mut challenge = [0u8; 36];
+            if host.read_exact(&mut challenge).await.is_err() || &challenge[..4] != b"PMC1" {
+                let _ = ws
+                    .close(Some(CloseFrame { code: CloseCode::from(4409), reason: "".into() }))
+                    .await;
+                return;
+            }
+            if host.write_all(&dev_grant(&challenge)).await.is_err() {
                 return;
             }
             let mut buf = vec![0u8; 32 * 1024];

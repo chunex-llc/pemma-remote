@@ -68,8 +68,12 @@ jobs:
           print("version", cargo)
           EOF
 
-      - name: Test the token gate
-        run: cargo test --locked -p pemma-gate
+      - name: Test the grant gate
+        # Without the `dev-key` feature (the shipped build: no key 255), then with it (key 255, the
+        # development test key the stand-in for Pemma's server signs with).
+        run: |
+          cargo test --locked -p pemma-gate
+          cargo test --locked -p pemma-gate --features dev-key
 
       - name: Test the viewer's link and transport
         # The link's every refusal, the host pin, the WebSocket stream against a stub server (bytes
@@ -384,6 +388,19 @@ jobs:
       - name: Build the host
         run: |
           python3 .\build.py --portable --flutter --skip-portable-pack --hwcodec ${{ matrix.job.build-args }}
+
+      - name: The shipped build has no development features
+        # `pemma-dev-service` (and with it the gate's `dev-key`, key 255) must not be among what the
+        # build was made with: ask cargo what it resolves for exactly the features build.py passes.
+        shell: bash
+        run: |
+          FEATURES=$(python3 ./build.py --portable --flutter --skip-portable-pack --hwcodec ${{ matrix.job.build-args }} --print-features)
+          echo "features: $FEATURES"
+          cargo tree --locked -i pemma-gate -e features --features "$FEATURES" | tee /tmp/gate-features.txt
+          if grep -E 'feature "dev-key"|pemma-dev-service' /tmp/gate-features.txt; then
+            echo "::error::the shipped build includes a development feature"
+            exit 1
+          fi
 
       - name: Run the Rust tests
         # x64 only: the tests are the same code on arm64, and that runner is the slow one.
@@ -784,6 +801,18 @@ jobs:
           sed -i -e "s/MACOSX_DEPLOYMENT_TARGET = [0-9]*.[0-9]*;/MACOSX_DEPLOYMENT_TARGET = ${MIN_MACOS_VERSION};/" flutter/macos/Runner.xcodeproj/project.pbxproj
           echo "MACOSX_DEPLOYMENT_TARGET=${MIN_MACOS_VERSION}" >> "$GITHUB_ENV"
           ./build.py --flutter --hwcodec --unix-file-copy-paste --screencapturekit
+
+      - name: The shipped build has no development features
+        # `pemma-dev-service` (and with it the gate's `dev-key`, key 255) must not be among what the
+        # build was made with: ask cargo what it resolves for exactly the features build.py passes.
+        run: |
+          FEATURES=$(./build.py --flutter --hwcodec --unix-file-copy-paste --screencapturekit --print-features)
+          echo "features: $FEATURES"
+          cargo tree --locked -i pemma-gate -e features --features "$FEATURES" | tee /tmp/gate-features.txt
+          if grep -E 'feature "dev-key"|pemma-dev-service' /tmp/gate-features.txt; then
+            echo "::error::the shipped build includes a development feature"
+            exit 1
+          fi
 
       - name: Run the Rust tests
         run: |

@@ -47,34 +47,12 @@ fn start_host(
     (task, rx)
 }
 
-fn session_for(dir: &std::path::Path, token: &[u8; TOKEN_LEN]) -> PathBuf {
-    use sha2::{Digest, Sha256};
-    use std::os::unix::fs::PermissionsExt;
-    let folder = dir.join("updater").join("remote");
-    std::fs::create_dir_all(&folder).unwrap();
-    let hash: String = Sha256::digest(token).iter().map(|b| format!("{:02x}", b)).collect();
-    let expires = chrono::DateTime::<chrono::Utc>::from(
-        std::time::SystemTime::now() + Duration::from_secs(300),
-    )
-    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let path = folder.join("session.json");
-    std::fs::write(
-        &path,
-        format!(r#"{{"sessionId":"rs_t","tokenSha256":"{hash}","expiresAt":"{expires}"}}"#),
-    )
-    .unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-    path
-}
-
-fn test_gate(path: PathBuf) -> Arc<Gate> {
-    Gate::with_options(
-        path,
-        GateOptions {
-            trust: Trust::current_user_for_tests(),
-            ..GateOptions::default()
-        },
-    )
+fn test_gate() -> Arc<Gate> {
+    Gate::with_options(GateOptions {
+        timeout: GRANT_TIMEOUT,
+        max_pending: MAX_PENDING,
+        keys: vec![(7, crate::gate::tests::public_key(&crate::gate::tests::SEED_A))],
+    })
 }
 
 #[tokio::test]
@@ -87,15 +65,14 @@ async fn an_admitted_socket_reaches_the_launched_host_and_works_there() {
     let link = ServiceLink::bind(registry, &socket, None).unwrap();
     let (host, mut handed) = start_host(socket);
 
-    let token = [0x42u8; TOKEN_LEN];
-    let session = session_for(dir.path(), &token);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(serve_in_service(listener, test_gate(session.clone()), LinkSlot::with(link)));
+    tokio::spawn(serve_in_service(listener, test_gate(), LinkSlot::with(link)));
 
     let mut client = TcpStream::connect(addr).await.unwrap();
-    let mut first = crate::MAGIC.to_vec();
-    first.extend_from_slice(&token);
+    let mut challenge = [0u8; CHALLENGE_LEN];
+    client.read_exact(&mut challenge).await.unwrap();
+    let mut first = crate::gate::tests::grant(&crate::gate::tests::SEED_A, 7, &challenge);
     first.extend_from_slice(b"hello");
     client.write_all(&first).await.unwrap();
 
@@ -103,8 +80,7 @@ async fn an_admitted_socket_reaches_the_launched_host_and_works_there() {
         .await
         .expect("the host is handed the admitted socket")
         .unwrap();
-    assert!(!session.exists(), "the file was deleted by the service, before the handoff");
-    // The host continues from "admitted": the token frame is gone, what follows is there.
+    // The host continues from "admitted": the grant is gone, what follows is there.
     let mut hello = [0u8; 5];
     at_host.read_exact(&mut hello).await.unwrap();
     assert_eq!(&hello, b"hello");

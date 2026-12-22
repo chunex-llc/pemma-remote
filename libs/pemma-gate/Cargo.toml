@@ -3,22 +3,22 @@ name = "pemma-gate"
 version = "0.1.0"
 edition = "2018"
 license = "AGPL-3.0-only"
-description = "Pemma Support: the token gate and loopback listener of the remote screen host"
+description = "Pemma Support: the grant gate and loopback listener of the remote screen host"
 
 # Pemma's own code, kept out of RustDesk's crates so a merge from upstream never touches it.
 # It depends on nothing of RustDesk's, so its tests build and run without vcpkg.
 
 [features]
-# Test hooks (an owner-check bypass and gate options). The host must not enable it.
-test-hooks = []
+# Adds key number 255, a fixed test key whose private half is public (in the tests and in the
+# development stand-in for Pemma's server), so a development host can be let in on a Linux box.
+# Only `pemma-dev-service` of the host enables it; no shipped build does.
+dev-key = []
 
 [dependencies]
-chrono = { version = "0.4", default-features = false, features = ["std"] }
+getrandom = "0.2"
 log = "0.4"
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-sha2 = "0.10"
-subtle = "2"
+# libsodium, as RustDesk's own crates already link it: strict Ed25519 verification.
+sodiumoxide = "0.2"
 tokio = { version = "1.44", features = ["net", "io-util", "time", "rt", "sync", "macros"] }
 
 [target.'cfg(unix)'.dependencies]
@@ -29,5 +29,6 @@ socket2 = "0.5"
 winapi = { version = "0.3", features = ["accctrl", "aclapi", "combaseapi", "fileapi", "handleapi", "knownfolders", "minwindef", "ntdef", "minwinbase", "processthreadsapi", "sddl", "securitybaseapi", "shlobj", "sysinfoapi", "winbase", "winerror", "winnt", "winsock2"] }
 
 [dev-dependencies]
+base64 = "0.22"
 tempfile = "3"
 tokio = { version = "1.44", features = ["rt-multi-thread", "test-util"] }

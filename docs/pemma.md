@@ -2,25 +2,31 @@
 
 This repository is RustDesk 1.5.5 (AGPL-3.0) changed into the controlled side of Pemma Support, the
 remote screen Pemma's staff use to help a salon on the salon's PC. RustDesk's copyright and licence are
-unchanged ([LICENCE](../LICENCE)). Pemma's own code is in `libs/pemma-gate` (the token gate and the
+unchanged ([LICENCE](../LICENCE)). Pemma's own code is in `libs/pemma-gate` (the grant gate and the
 listener) and `src/pemma.rs` (policy inside RustDesk); the other changes are small cut points listed at
 the end.
 
 There is no RustDesk server, ID, password, relay or account here. A session works like this:
 
-1. Pemma's agent on the PC holds an outbound tunnel to Pemma. Staff click "Remote in"; Pemma writes the
-   SHA-256 of a one-time token to `session.json` on the PC (through the admin-rights updater service)
-   and gives the token to the staff member's viewer.
-2. The viewer's bytes reach the PC as a plain TCP connection from the agent to `127.0.0.1:21118`.
-3. The first thing on that connection is the **token frame** below. If it checks out, the host deletes
-   `session.json` and RustDesk's own handshake takes over on the same connection.
+1. Pemma's agent on the PC holds an outbound tunnel to Pemma. Staff click "Remote in"; Pemma's server
+   opens a stream through the tunnel to `127.0.0.1:21118` on that PC and gives the staff member's viewer
+   the other end. Nothing is written on the PC.
+2. As the service accepts that connection it sends a **challenge**: 36 bytes, `PMC1` and 32 fresh random
+   bytes, new for every connection. Pemma's server reads it from the stream and answers with a **grant**: 69 bytes
+   holding an Ed25519 signature of that challenge, made with a key only Pemma holds.
+3. If the grant verifies against a public key built into this program, the service lets the connection
+   in and RustDesk's own handshake takes over on the same connection. Otherwise it closes the
+   connection and says nothing more. Nothing of RustDesk's protocol is spoken before a grant verifies.
+
+The wire format is section 8.5 of Pemma's pipe protocol; this document says what this program does with
+it.
 
 ## The listener
 
 The host listens on `127.0.0.1:21118` and on nothing else that accepts remote control. It binds no
 other network address and makes no outbound connection (see *No network* below).
 
-The **long-lived privileged service** owns the one listener and the token gate: the Windows service
+The **long-lived privileged service** owns the one listener and the grant gate: the Windows service
 process (LocalSystem), or the root LaunchDaemon on macOS. It binds the port when it starts, **before**
 it makes the handoff endpoint, and does not release it for as long as it runs. On Windows the socket is
 bound with `SO_EXCLUSIVEADDRUSE`, so no other process can bind the port while the service holds it. The
@@ -39,7 +45,7 @@ of who is listening, below, is a **required** defence, not an extra one.
 
 ### How an admitted connection reaches the host
 
-The service checks the token and deletes `session.json` itself, then passes **that one socket** to the
+The service sends the challenge and verifies the grant itself, then passes **that one socket** to the
 host process it launched for the current session. The host continues exactly as it would for a
 connection it had accepted itself.
 
@@ -64,10 +70,10 @@ connection it had accepted itself.
 
 ### The agent MUST check who is listening
 
-Before it writes the token frame, the agent that connects to `127.0.0.1:21118` verifies that the process
-serving that connection is the Pemma Support remote service running as LocalSystem:
+Before it carries the stream (pipe protocol 8.5), the agent that connects to `127.0.0.1:21118` verifies
+that the process serving that connection is the Pemma Support remote service running as LocalSystem:
 
-1. connect, and **do not send anything yet**;
+1. connect, and **do not send anything**;
 2. find the connection in `GetExtendedTcpTable` (`TCP_TABLE_OWNER_PID_ALL`): the row whose local endpoint
    is `127.0.0.1:21118` and whose remote endpoint is this socket's own local endpoint, that is, the
    server end of the connection just made (not any listener on the port, which could be another process
@@ -80,104 +86,86 @@ serving that connection is the Pemma Support remote service running as LocalSyst
    can run a copy of the program, and only the account separates it from the service. If the agent
    cannot open a LocalSystem process's token, it may read the account from
    `WTSEnumerateProcessesEx` (level 1, `pUserSid`) instead;
-5. only then write the 36 bytes. If anything differs, close without sending the token.
+5. only then carry the stream. If anything differs, close the connection and answer `502` `refused`.
 
-The token is a one-time secret: a process that is not the service must never receive it.
+A grant is not a secret and opens nothing but the connection whose challenge it signs. What the check
+guards against is another program on the port: a standard user's program can listen on it while the
+service is not (across a service restart the port is free for a moment, see above) and show Pemma's
+staff a screen that is not the PC's. So **the agent must make the check on every connection, every
+time.** On macOS the owning process's uid must be 0.
 
-Because a service restart leaves the port free for a moment, this check is what keeps a token away from
-a process that took it then: **the agent must make it on every connection, every time**. On macOS the
-owning process's uid must be 0.
+## The challenge and the grant
 
-## The token frame (what a viewer sends first)
-
-Exactly 36 bytes, written before any RustDesk message:
+The service speaks first, and says only this. As it accepts a connection it sends the **challenge**,
+exactly 36 bytes:
 
 | Offset | Length | Content |
 |---|---|---|
-| 0 | 4 | the ASCII bytes `PMT1` (magic and version) |
-| 4 | 32 | the session token: 32 opaque bytes |
+| 0 | 4 | the ASCII bytes `PMC1` (magic and version) |
+| 4 | 32 | 32 bytes from the operating system's secure random source (`getrandom`), new for this connection |
 
-`tokenSha256` in `session.json` is the SHA-256 of **those 32 bytes**, as 64 lowercase hex characters.
-If Pemma keeps the token as text (hex or base64), the viewer decodes it to the 32 bytes before sending,
-and Pemma hashes the same 32 bytes. Nothing else is read before the decision, so the viewer follows the
-frame straight with RustDesk's first message.
+The connection is let in only by a **grant**, which the service reads as exactly 69 bytes, all of them
+within **10 seconds** of accepting the connection:
 
-A host that refuses closes the TCP connection and sends nothing: no error, no RustDesk message. A viewer
-sees the connection close (or reset) and cannot tell why.
+| Offset | Length | Content |
+|---|---|---|
+| 0 | 4 | the ASCII bytes `PMG1` (magic and version) |
+| 4 | 1 | the number of the key that signed |
+| 5 | 64 | an Ed25519 signature of the 54 bytes below |
 
-## `session.json`
+The signed bytes are the ASCII text `pemma-remote-grant-v1` (21 bytes), one zero byte, and the 32 random
+bytes of the challenge. Nothing else is read before the decision, so the other end follows the grant
+straight with RustDesk's first message (in a session, that end is Pemma's server and the bytes are the
+viewer's; the viewer never sees the challenge or the grant).
 
-Written by Pemma's updater service, read by this host. Location (contract: *pipe-protocol.md* 8.5):
+The service verifies the signature against the public key built into it for that number, with libsodium's
+`crypto_sign_verify_detached` (through `sodiumoxide`, which RustDesk's own crates already link), which
+refuses a non-canonical signature and a small-order point, so the check is strict. The keys:
 
-| | Path |
-|---|---|
-| Windows | `%ProgramData%\PemmaSupportUpdate\remote\session.json` |
-| macOS | `/Library/Application Support/Pemma Support/updater/remote/session.json` |
+| Number | Public key (32 bytes, base64) | Where it exists |
+|---|---|---|
+| `1` | `zW43Z3Axd5hyj4WFphNMYlBKoqU8yBu/KCWD+2GV+Bg=` | every build. The private half is in Google Cloud KMS and cannot be exported. |
+| `255` | the public half of a fixed test key | **only a build with `pemma-gate`'s `dev-key` feature**, which the host's `pemma-dev-service` feature turns on and no shipped build does. The private half is a test fixture, public on purpose (seed `[0x55; 32]`, in the tests and in the stand-in for Pemma's server), and signs nothing real. A test proves a build without the feature has no key 255 (nor any key but `1`). |
 
-The directory is one function, `pemma_gate::session_dir`. Content:
+A new key number is added in a release before Pemma signs anything with it, so a key can be replaced.
 
-```json
-{ "sessionId": "rs_…", "tokenSha256": "<64 lowercase hex>", "expiresAt": "2026-12-20T09:20:00Z" }
-```
+**A known answer for key 1.** Google Cloud KMS (`grant-1`, the real key) signed the 54 bytes
+`pemma-remote-grant-v1`, a zero byte and the 32 bytes `00 01 02 … 1f`; the signature, in hex, is
+`275fbbc438f1aaa2d85d137257733d7658db28e96b72016819276bae6d08fcb4a43e74c0ce4f4f1fe6216b83ae6101bb1341012bc480831ce452e0eafcdef907`.
+A test in every build checks that the built-in key 1 accepts it for that challenge and refuses it for the
+challenge with one byte changed. It is not a secret and opens nothing, because the service never sends
+that challenge (each one is random).
 
-A connection is admitted only when all of these hold; the file is read again for every connection:
+**What refuses a connection.** A grant that is short (the connection closes or goes silent: the peer
+has the 10 seconds to finish it), late, begins with anything but `PMG1`, names a key number the program
+does not have, or whose signature does not verify for *this connection's* challenge under *that* key
+number. The service then closes the TCP connection and sends nothing more: no error, no RustDesk
+message. A viewer sees the connection close (or reset) and cannot tell why. A refusal is only logged.
 
-- the file exists as a plain file (a link, a directory, a FIFO or a file over 4 KiB is refused), is
-  valid JSON with a non-empty `sessionId`, a `tokenSha256` of exactly 64 characters of `0-9a-f`, and
-  an RFC 3339 `expiresAt`;
-- **who made it**: the open file, and the folder it is in, are owned by a trusted account, or the file
-  is not believed. Windows: the owner (read with `GetSecurityInfo` on the open handle) is SYSTEM
-  (`S-1-5-18`) or Administrators (`S-1-5-32-544`), and the folder is a plain folder, not a link.
-  Unix: `uid == 0`, and neither the file, `remote` nor `{updater}` is writable by group or others.
-  Windows also reads the DACL of the open file and of the folder, and refuses a missing (NULL) DACL,
-  an entry type it does not know, and any allow entry that applies to the object itself (not
-  inherit-only) and gives an account other than SYSTEM or Administrators any of: add file, add
-  subdirectory, delete child, write attributes, write extended attributes, delete, change permissions,
-  take ownership, generic write or all (for the file, write data and append are the same bits). Any error reading
-  these refuses. The file must have exactly one link (a hard link puts the same file under a name in
-  a folder someone else controls). The same folder rule applies to `{updater}` (`PemmaSupportUpdate`)
-  above `remote`, so a pre-created `{updater}` cannot swap `remote`. `{updater}` and `remote` are opened
-  by handle without following a link (a junction or symlink is refused) and **held open without delete
-  sharing from before the file is opened until it has been deleted**, so neither can be renamed away in
-  between, and the folder checks are made on those same handles.
-  The updater must therefore create `{updater}`, `remote` and the file as SYSTEM, with protected
-  permissions (inheritance removed; SYSTEM and Administrators full control). **Standard users should
-  have no access to `remote` and to the file at all, read included**: the file holds a token hash and the
-  session's expiry, and read access is not needed. The gate does not need Users to be able to read it,
-  and it refuses write rights only. A
-  folder that inherits `%ProgramData%`'s permissions lets standard users create files in it and is
-  refused. **If `{updater}` or `remote` already exists and the updater does not own it, the updater must
-  rename it away and create a fresh one; it must never take ownership of it, or change its permissions,
-  in place** (a user who pre-created it may hold handles or hard links into it). While the gate reads a
-  session it holds `{updater}` and `remote` open without delete sharing, so an updater that replaces the
-  file or renames a folder in that instant gets a sharing violation: **it must retry** (a few times over
-  a second) rather than treat it as a failure;
-- the frame's SHA-256 equals `tokenSha256` (compared in constant time);
-- the time now is before `expiresAt`;
-- `expiresAt` is at most 10 minutes after the file was **written**, taken as the file's last-modified
-  time (the file has no issued-at field), **and** at most 10 minutes after now. A last-modified time more
-  than 5 seconds in the future is refused. The updater must write the file fresh for each session
-  (create or replace it; do not copy an older file with its time kept);
-- the host can delete the file. It does so as it admits the connection, before RustDesk's handshake, so
-  one token opens one session. If it cannot delete, it refuses.
+**One challenge, one answer.** The service keeps no list of challenges and no clock: each connection's
+challenge exists only in the task serving it. A signature opens the one connection whose challenge it
+signs, and no other (not a second connection on this PC, not another PC, not later), because the other
+challenges are different random bytes. No file, queue or setting is read, so there is nothing for the
+updater, the agent or a user of the PC to write, and a grant needs no agreement between them.
 
-A wrong token, an expired or too-long session, a missing or malformed file all leave the file as it is
-(the updater owns it; a wrong guess must not cancel the real session). A peer that does not deliver the
-whole frame within 5 seconds is dropped, and each connection is checked in its own task, so a silent
-peer does not hold up the next one. Up to 2048 connections wait at the gate at once; when that many
-are waiting, the oldest is dropped to take the newest, so a loop of silent local connections never
-keeps the real viewer out.
+**Any number of connections can be pending at once, and each is checked in its own task, so a
+silent peer holds up nobody.** Each connection needs its own grant. File transfer, terminal windows and
+a reconnect after a drop open separate TCP connections (RustDesk gives each its own), so each has its
+own challenge and Pemma's server signs each one; they need not wait for each other. Up to 2048
+connections wait at the gate at once; when that many are waiting, the oldest is dropped to take the
+newest, so a loop of silent local connections never keeps the real viewer out.
 
-Each TCP connection needs its own token. File transfer, terminal windows and a reconnect after a drop
-open separate TCP connections (RustDesk gives each its own), so a viewer that opens them needs a
-session file, and so a token, for each one; Pemma writes a fresh `session.json` for each.
+**No file on the PC.** Nothing here reads `session.json` or `{updater}\remote\` (the folder setup creates
+for the updater): not their content, not their owner or permissions, and nothing deletes anything. The
+owner and permission checks that remain are the ones for the install folder and its files (below), and
+the handoff endpoints' checks of who connects.
 
 The connection is plaintext on loopback, and the agent, which carries it, can read and inject into it.
 That is by design: the agent's tunnel is what protects the session once it leaves the PC.
 
 ## What an admitted session can do
 
-The token is the whole authorisation: no ID, password, accept prompt on the PC, 2FA, trusted-device list
+The grant is the whole authorisation: no ID, password, accept prompt on the PC, 2FA, trusted-device list
 or IP allow-list. The session has what RustDesk gives a fully authorised controller of an installed
 service: screen, keyboard and mouse (including the secure desktop and UAC prompts, as the installed
 service allows), clipboard, file transfer, terminal, and the controller's tools on a service (restart
@@ -360,8 +348,7 @@ release and checks a signature on each, so there are no loose DLLs or asset fold
     (a user made it first, say, or it is a link), it is **moved aside** to
     `PemmaSupportRemote.refused-<time>-<pid>` next to it, nothing is run from it, a fresh protected folder
     is made, and `--uninstall-service` removes the moved folders too. After unpacking, **every file** in it
-    is checked with the same owner and DACL rule as `session.json`'s folders (owner SYSTEM or
-    Administrators, no other account may write, one link). Anything that fails is refused and nothing
+    is checked by owner and DACL (owner SYSTEM or Administrators, no other account may write, one link). Anything that fails is refused and nothing
     runs from there. Every path in the package is checked to stay inside the folder it is unpacked into.
     The unpacked program (`--service`, `--server`) checks the folder it runs from again on every start
     and exits if it fails. **That check runs after the program's first libraries have loaded**, so the
@@ -408,8 +395,8 @@ Both exit 1 with a message on failure (5 if not elevated). (An installer that ru
 next slice; this one writes none.)
 
 Where files end up: the unpacked application in `%ProgramData%\PemmaSupportRemote\<version>-<build>\`;
-state and logs under the SYSTEM profile's `Pemma Support` folder; `session.json` in
-`%ProgramData%\PemmaSupportUpdate\remote\` (the updater's, not this program's).
+state and logs under the SYSTEM profile's `Pemma Support` folder. The program reads nothing from the
+updater's folders.
 
 ## Nothing elevates itself
 
@@ -448,7 +435,7 @@ shipped; nothing loads it.
 
 The same program, on the staff member's Windows PC or Mac, in a viewer mode. A staff member clicks
 "Remote in" in Pemma's admin site; their browser opens a link; the viewer opens a window onto the
-salon PC. They never see or type an ID, a password, an address or a token. The RustDesk client core
+salon PC. They never see or type an ID, a password, an address or a key. The RustDesk client core
 is unchanged; what is Pemma's is the link, the transport, and what the window shows.
 
 ### The link
@@ -482,8 +469,9 @@ opened by someone else makes the staff member's own first stream fail ("This lin
 **Where the key is, and is not.** It is never logged (the type has no `Display` and a silent `Debug`;
 a test starts a logger that asks for everything, applies the viewer's clamp, runs sessions of every
 kind and looks at every line any crate wrote), never written to disk, and not in RustDesk's own
-records (a viewer writes no peer file, no recent-sessions entry; the peer id is the session id and the
-key is never given to RustDesk's code). **It is on a command line for a moment, and that is not
+records (a viewer writes no peer file and no recent-sessions list of RustDesk's; the peer id is the
+session id and the key is never given to RustDesk's code; **one thing it does leave on Windows** is
+described at the end of this section). **It is on a command line for a moment, and that is not
 hidden:** the browser starts the single file as `"<file>" --view "<link>"`, so the link is in the
 command line of that process from its creation, visible to process-creation logging (Sysmon, ETW,
 audit policies) and to any process of the same user that reads command lines before the file blanks
@@ -519,6 +507,16 @@ is over, the same id opens a new one.) A `--view` is refused (exit 5) when the p
 In viewer mode the client core refuses any peer that is not one of the viewer's own sessions before
 anything can dial (`Client::_start`): no address, no domain, no ID.
 
+**What a Windows session leaves behind.** Upstream RustDesk, on Windows, when a connection's host
+description arrives (`handle_peer_info`, then `on_connected`, `src/ui_session_interface.rs`), creates an
+empty file `%TEMP%\<peer id>.<app name in lower case>` and adds it to the user's Recent Documents
+(`SHAddToRecentDocs`, `src/platform/windows.cc`). This fork does not change it, so in the viewer on
+Windows a connected stream leaves an empty file such as `%TEMP%\rs_<session id>.pemma support`, which
+is never deleted, and an entry with that name in Windows' Recent list (File Explorer's Recent files and
+the program's jump list). It holds no key and no credential, only the session id, which is not secret.
+It happens for each connected stream, including a file transfer or terminal window's. Read from the
+code; not seen on a real PC. Nothing like it exists on macOS (the code is Windows-only).
+
 ### The viewer's transport
 
 The viewer reaches the salon PC only through Pemma. The contract, which Pemma's server is built to:
@@ -538,16 +536,28 @@ The viewer reaches the salon PC only through Pemma. The contract, which Pemma's 
      starts Remote in again.
 2. After the `101`, **binary messages carry the byte stream in both directions**; message boundaries
    mean nothing; a **text message is a protocol error** (the viewer closes with 1002).
-3. The viewer sends RustDesk's own protocol from its first byte. **Pemma's server sends the `PMT1` token
-   frame to the salon PC itself** (see "The token frame"), so the viewer never holds a token.
-4. Close codes (or the HTTP status of a refused upgrade) the viewer shows as plain sentences:
-   - `4401` (HTTP 401, 403): "This link is no longer valid. Start Remote in again from Pemma."
-   - `4404` (HTTP 404), and a normal close (1000, 1001): "The session has ended."
-   - `4409` (HTTP 409): "The salon PC is not connected."
-   - `4429` (HTTP 429): "Too many connections for this session."
-   - `1011`, any network error, any other code or HTTP status, a TLS failure: "Could not reach Pemma."
-   - a protocol error (a text message, a missing subprotocol, 1002 and the like): "Pemma sent something
-     this viewer does not understand. Start Remote in again from Pemma."
+3. The viewer sends RustDesk's own protocol from its first byte. **Pemma's server answers the salon PC's
+   challenge itself**: it reads the 36-byte challenge the service sends, signs it, and sends the 69-byte
+   grant (see "The challenge and the grant") before it carries a byte of the viewer's. The viewer never
+   sees a challenge or a grant.
+4. **What Pemma's server sends** (the pipe protocol's section 9, "Refusals"): before a stream is let in,
+   an HTTP status on the upgrade, never `101`: `401` (no or wrong bearer), `404` (no such session, or it
+   has ended) or `429` (too many: at most 8 streams at once for a session). After `101`, `4409` for a
+   stream whose PC is offline, refuses the `CONNECT` or sends no challenge, and for one whose PC ends the
+   connection later: the session and its other streams stay. `1000` and `4404` mean the session itself
+   has ended. A server that is restarting closes with `1012`, and the viewer may reconnect.
+   **What the viewer understands**, as plain sentences, is wider than what the server sends: it takes
+   `4401` and `4429` as close codes and `403` and `409` as statuses too, and treats each as its
+   counterpart. Close codes (or the HTTP status of a refused upgrade):
+   - `401`, `403`, `4401`: "This link is no longer valid. Start Remote in again from Pemma."
+   - `404`, `4404`, a normal close (`1000`, `1001`): "The session has ended."
+   - `409`, `4409`: "The salon PC is not connected."
+   - `429`, `4429`: "Too many connections for this session."
+   - `1012`, `1011`, any network error, any other code or HTTP status, a TLS failure: "Could not reach
+     Pemma." So a restarting server's `1012` shows that sentence, and only if the client core has not
+     opened a fresh stream within 3 seconds (below); the viewer never reconnects on its own.
+   - a protocol error (a text message, a missing subprotocol, `1002`, `1003`, `1007` to `1010`): "Pemma
+     sent something this viewer does not understand. Start Remote in again from Pemma."
 
 **How it is wired** (`libs/pemma-viewer`, `src/pemma_viewer.rs`, one hook in `src/client.rs`): the
 client core's connect function, for a peer that is a session of this viewer, asks the viewer for a
@@ -560,10 +570,11 @@ goes to the client core, the other is pumped to and from the WebSocket. Each new
 its own stream.
 
 **When a stream ends.** Closing the window ends every stream. A stream that ends for a reason that
-cannot be retried (4401, 4404, a normal close, a protocol error) ends the session at once, whichever
-stream it was, and no more are opened. The main stream ending for another reason (the salon PC not
-connected, network) leaves the core 3 seconds to reconnect on a fresh stream; if it has not, the
-window says why. The viewer itself never retries a stream.
+cannot be retried (the link no longer valid: `401`, `403`, `4401`; the session ended: `404`, `4404`, a
+normal close; a protocol error) ends the session at once, whichever stream it was, and no more are
+opened. The main stream ending for another reason (the salon PC not connected, too many streams,
+`1012`, network) leaves the core 3 seconds to reconnect on a fresh stream; if it has not, the window
+says why. Another stream (file transfer, terminal) ending for one of those reasons ends only itself. The viewer itself never retries a stream.
 
 **No other network.** In viewer mode the program opens no connection, lookup or listener other than
 these streams (the host's rules apply: `NO_OUTSIDE_NETWORK`). The mode also removes the macOS listener
@@ -676,10 +687,12 @@ and what became of it:
 
 ### Reading the contract
 
-Where the contract could be read two ways, this is the reading taken: `server` is one of two exact names
-(no subdomain of anything else); a trailing slash after `view` is tolerated and nothing else is; the host name is compared case-insensitively; an HTTP 401 or 403
-before the upgrade is the same as `4401` (and 404, 409, 429 likewise); a normal close from Pemma (1000,
-1001) is "The session has ended"; a key must be canonical base64url; the `Authorization` header and the
+Where the contract could be read two ways, this is the reading taken: `server` is exactly
+`remotesupport.pemma.com` (a build made with `pemma-dev-server` also accepts `pipe.pemma.ai`; no name
+under any other domain, and no other subdomain); a trailing slash after `view` is tolerated and nothing else is; the host name is compared case-insensitively; the server sends
+only section 9's refusals (HTTP 401, 404, 429 before the upgrade; `4409`, `4404`, `1000`, `1012` after it),
+and the viewer also takes `4401` and `4429` as close codes and HTTP 403 and 409 as statuses, each as its
+counterpart; a normal close from Pemma (1000, 1001) is "The session has ended"; a key must be canonical base64url; the `Authorization` header and the
 subprotocol are sent on every stream, and a server that does not echo the subprotocol is a protocol error.
 
 ### What Pemma's server must do
@@ -700,20 +713,27 @@ The viewer is built on these; the server is built to them.
   link is no longer valid". (The window is the server's to set; 120 seconds is the recommendation.) The `Pemma-Remote-Credential` it returns is 256 random bits,
   valid for the session, **tied to the session id in the path** (it opens no other session's streams),
   **revoked at its end**.
-- A low limit on concurrent streams for a session (close `4429`), and rate limits on upgrades and on
+- A low limit on concurrent streams for a session (at most 8 at once), and rate limits on upgrades and on
   failed bearers.
-- **Never log** the `Authorization` header, the link key or the credential, and never put them in a URL
+- **Refusals.** Before a stream is let in, refuse the upgrade with an HTTP status and never answer `101`:
+  `401` (no or wrong bearer), `404` (no such session, or it has ended) or `429` (too many: at most 8
+  streams at once for a session). After `101`, a stream whose PC is offline, refuses the `CONNECT` or
+  sends no challenge is closed with `4409`, and so is a stream whose PC ends the connection later: the
+  session and its other streams stay. `1000` and `4404` mean the session itself has ended. A server that
+  is restarting closes with `1012`, and the viewer may reconnect (see "When a stream ends").
+- **Never log** the `Authorization` header, the link key, the credential or a grant, and never put them in a URL
   (the key is in the link the browser opens, which is why it is single-use).
-- **Never give the viewer a token.** For each stream the server writes a fresh `session.json` on the
-  salon PC and sends the `PMT1` frame to **that session's salon PC only**. The host reads one
-  `session.json` and deletes it as it admits a connection, so there is **one pending token per salon PC
-  at a time**: streams that open back to back or overlapping (the core opens the file transfer and the
-  terminal at once, and reconnects) are **queued**, each token handed over and consumed before the next
-  is written, never two written over each other.
+- **Never give the viewer the challenge or a grant.** For each stream, Pemma's server opens a `CONNECT`
+  stream to `127.0.0.1:21118` on **that session's PC** (the agent checks who listens first), reads the
+  36-byte challenge, has its signing key (Google Cloud KMS) sign the 54 bytes of "The challenge and the
+  grant", sends the 69-byte grant, and only then carries bytes both ways. It signs a challenge only
+  there: for a stream of an open session, read from that session's PC, once. It signs nothing else, and
+  never a challenge given to it by anyone but the PC. There is no queue: the streams of a session can be
+  opened and answered at the same time, each with its own challenge.
 - **Never record or log the contents of a stream.**
 - Keep an **audit record** of which staff account opened which session, and of every stream of it.
 - **One honest sentence: the session inside the stream is not end-to-end encrypted** (the host's
-  RustDesk handshake is the unsecured one, because the token at the door is the authorisation), so
+  RustDesk handshake is the unsecured one, because the grant at the door is the authorisation), so
   Pemma's server can see the screen, keystrokes, clipboard and files of every session it carries.
 
 ### Testing it
@@ -724,12 +744,20 @@ The viewer is built on these; the server is built to them.
   credential for the rest, a first stream without a credential, a text message, the loopback pair
   ignoring decoys, the key and credential in no log line of any crate at any level with the viewer's
   clamp on). Without the feature: the build has no way to add a host.
+- `cargo test -p pemma-gate` (and again with `--features dev-key`): the challenge and the grant. A good
+  grant is admitted; a wrong signature, a signature for another challenge, the right signature under
+  the wrong key number, an unknown key number, 68 bytes and then silence, a grant that is late and one
+  with the wrong magic are each closed without a word; two connections pending at once are each
+  admitted by their own grant and neither by the other's; the challenge differs on every connection;
+  a build without `dev-key` has no key 255 and no key but `1`.
 - `cargo test --lib` in the host: viewer mode and the sessions, the stream a client core's connection
   gets through a stub of Pemma's server, the clipboard gates (off, on for one session, files never, a
   new session off), the command list, the privileged-process refusals.
 - On a box (`res/pemma/e2e_viewer.sh`, with `res/pemma/audit_viewer_network.sh` tracing the viewer's
   network calls): the dev-feature host service on Linux under a virtual display, a stub of Pemma's
-  server that sends `PMT1` and the token to `127.0.0.1:21118` and pipes, and a viewer that does the
+  server that reads the 36-byte challenge from `127.0.0.1:21118`, signs it with the development
+  key 255, sends the grant and pipes (the host is built with `pemma-dev-service`, which turns on the
+  gate's `dev-key`), and a viewer that does the
   client's side of RustDesk's login by hand and waits for video frames. It proves the bytes and the
   login go through the whole chain and the host sends its screen; it does not draw a window.
 
