@@ -26,8 +26,20 @@ class AppDelegate: FlutterAppDelegate {
             // host closes it when the banner's end of the connection goes away.
             NSApp.setActivationPolicy(.accessory)
             removeQuitAndHideItems()
+            // On every Space, and not movable off one, so it cannot be put out of sight by
+            // switching Spaces. (Windows made later are covered by the timer.)
+            keepOnEverySpace()
+            Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+                self?.keepOnEverySpace()
+            }
         }
         NSApplication.shared.activate(ignoringOtherApps: true);
+    }
+
+    private func keepOnEverySpace() {
+        for window in NSApp.windows {
+            window.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary]
+        }
     }
 
     private func removeQuitAndHideItems() {

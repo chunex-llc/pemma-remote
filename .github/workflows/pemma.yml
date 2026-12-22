@@ -71,6 +71,16 @@ jobs:
       - name: Test the token gate
         run: cargo test --locked -p pemma-gate
 
+      - name: Test the viewer's link and transport
+        # The link's every refusal, the host pin, the WebSocket stream against a stub server (bytes
+        # both ways, close codes to sentences, a second stream, the key in no log line). The
+        # development feature only lets the tests use `localhost`; the build without it is tested
+        # too, and has no way to add a host.
+        run: |
+          cargo test --locked -p pemma-viewer --features dev
+          cargo test --locked -p pemma-viewer --features dev,dev-server
+          cargo test --locked -p pemma-viewer
+
       - name: Setup vcpkg
         uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11
         with:
@@ -422,6 +432,48 @@ jobs:
           if ($info.CompanyName -ne 'Chunex LLC') { throw "CompanyName is '$($info.CompanyName)'" }
           Get-Item $exe | Select-Object Name, Length
 
+      - name: The single file's libraries load from the system folder only
+        shell: bash
+        run: |
+          flag=$(python3 libs/portable/check_load_flag.py pemma-support-remote/pemma-support-remote.exe)
+          echo "DependentLoadFlags: $flag"
+          [ "$flag" = "0x800" ]
+
+      - name: The viewer's link scheme is registered for one user, and refused from a shared folder
+        # `--register-viewer` points the browser at the file, for the current user only. The folder
+        # must be one nobody else can change; a copy in ProgramData (every user can write there) is
+        # refused. `--view` is refused when elevated (this runner is), with nothing unpacked.
+        shell: pwsh
+        run: |
+          $exe = (Resolve-Path ./pemma-support-remote/pemma-support-remote.exe).Path
+          $own = Join-Path $env:USERPROFILE 'pemma-viewer-test'
+          New-Item -ItemType Directory $own -Force | Out-Null
+          Copy-Item $exe "$own\pemma-support-remote.exe"
+          $p = Start-Process -FilePath "$own\pemma-support-remote.exe" -ArgumentList '--register-viewer' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "--register-viewer from the user's own folder exited $($p.ExitCode)" }
+          $cmd = (Get-ItemProperty 'HKCU:\Software\Classes\pemma-remote\shell\open\command').'(default)'
+          Write-Host "registered command: $cmd"
+          if ($cmd -ne "`"$own\pemma-support-remote.exe`" --view `"%1`"") { throw "unexpected command: $cmd" }
+          if ($null -eq (Get-ItemProperty 'HKCU:\Software\Classes\pemma-remote').'URL Protocol') { throw "no URL Protocol value" }
+          if (Test-Path 'HKLM:\Software\Classes\pemma-remote') { throw "registered for the whole machine" }
+          $p = Start-Process -FilePath "$own\pemma-support-remote.exe" -ArgumentList '--unregister-viewer' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "--unregister-viewer exited $($p.ExitCode)" }
+          if (Test-Path 'HKCU:\Software\Classes\pemma-remote') { throw "the registration is still there" }
+          $shared = Join-Path $env:ProgramData 'pemma-viewer-refuse'
+          New-Item -ItemType Directory $shared -Force | Out-Null
+          Copy-Item $exe "$shared\pemma-support-remote.exe"
+          $p = Start-Process -FilePath "$shared\pemma-support-remote.exe" -ArgumentList '--register-viewer' -Wait -PassThru
+          Write-Host "from a folder every user can write: exit $($p.ExitCode)"
+          if ($p.ExitCode -eq 0) { throw "registered from a folder other accounts can write" }
+          if (Test-Path 'HKCU:\Software\Classes\pemma-remote') { throw "a refused registration left a key" }
+          Remove-Item -Recurse -Force $shared, $own
+          # An elevated process does not open a link (this runner is elevated).
+          $link = 'pemma-remote://view?v=1&server=remotesupport.pemma.com&session=rs_ci&key=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+          $p = Start-Process -FilePath $exe -ArgumentList '--view',$link -Wait -PassThru
+          Write-Host "--view elevated: exit $($p.ExitCode)"
+          if ($p.ExitCode -ne 5) { throw "an elevated --view exited $($p.ExitCode), not 5" }
+          if (Test-Path "$env:LOCALAPPDATA\pemma-support-remote") { throw "an elevated --view unpacked files" }
+
       - name: Upstream's own commands are refused, and nothing is unpacked for them
         # Installing itself, updating itself, quick support, the portable service, elevating,
         # running as SYSTEM, a viewer window: none exists. Each is refused by the single file before
@@ -578,8 +630,8 @@ jobs:
           }
           if ($problems.Count -gt 0) { throw "something in the unpacked folder can be changed by an account other than SYSTEM or Administrators:`n$($problems | Select-Object -First 20 | Out-String)" }
           Write-Host "checked every folder and file: only SYSTEM and Administrators can change them"
-          # The privacy-mode helper was copied in when the files were unpacked.
-          if (-not (Test-Path (Join-Path $dirs[0].FullName 'RuntimeBroker_pemma.exe'))) { throw "RuntimeBroker_pemma.exe was not copied" }
+          # Privacy mode is off, so nothing makes the broker copy any more.
+          if (Test-Path (Join-Path $dirs[0].FullName 'RuntimeBroker_pemma.exe')) { throw "a privacy-mode broker was copied" }
           # The service listens on the loopback address, and only there.
           $deadline = (Get-Date).AddSeconds(60); $listening = $null
           while ((Get-Date) -lt $deadline -and -not $listening) {
@@ -747,9 +799,13 @@ jobs:
           [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist")" = "com.pemma.support.remote" ]
           EXPECTED=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")" = "$EXPECTED" ]
-          # No URL scheme is registered: nothing outside can open the app with a link.
-          if /usr/libexec/PlistBuddy -c 'Print :CFBundleURLTypes' "$APP/Contents/Info.plist" 2>/dev/null; then
-            echo "the app registers a URL scheme"; exit 1
+          # The one URL scheme is the viewer's, and nothing else.
+          [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleURLTypes:0:CFBundleURLSchemes:0' "$APP/Contents/Info.plist")" = "pemma-remote" ]
+          if /usr/libexec/PlistBuddy -c 'Print :CFBundleURLTypes:1' "$APP/Contents/Info.plist" 2>/dev/null; then
+            echo "more than one URL type"; exit 1
+          fi
+          if /usr/libexec/PlistBuddy -c 'Print :CFBundleURLTypes:0:CFBundleURLSchemes:1' "$APP/Contents/Info.plist" 2>/dev/null; then
+            echo "more than one URL scheme"; exit 1
           fi
           ls "$APP/Contents/MacOS"
           echo "RustDesk in the bundle's visible strings:"

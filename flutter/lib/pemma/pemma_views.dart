@@ -135,3 +135,68 @@ class PemmaBannerView extends StatelessWidget {
     );
   }
 }
+
+/// The viewer's small window while it opens the remote screen, and when it cannot: one sentence,
+/// and Close when there is something to close.
+class PemmaViewerMessageView extends StatelessWidget {
+  const PemmaViewerMessageView({Key? key, required this.message, this.onClose})
+      : super(key: key);
+  final String message;
+  final VoidCallback? onClose;
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      body: Padding(
+        padding: const EdgeInsets.all(28),
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Image.asset('assets/icon.png', width: 56, height: 56),
+            const SizedBox(height: 16),
+            Text(message, textAlign: TextAlign.center),
+            const SizedBox(height: 20),
+            if (onClose != null)
+              FilledButton(onPressed: onClose, child: const Text(kPemmaViewerClose))
+            else
+              const SizedBox(
+                  width: 24, height: 24, child: CircularProgressIndicator(strokeWidth: 2)),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// What covers the remote screen when the session is over: why, and Close.
+class PemmaViewerEndedView extends StatelessWidget {
+  const PemmaViewerEndedView({Key? key, required this.sentence, required this.onClose})
+      : super(key: key);
+  final String sentence;
+  final VoidCallback onClose;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      color: Colors.black54,
+      alignment: Alignment.center,
+      child: Material(
+        borderRadius: BorderRadius.circular(8),
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 360),
+                child: Text(sentence, textAlign: TextAlign.center),
+              ),
+              const SizedBox(height: 16),
+              FilledButton(onPressed: onClose, child: const Text(kPemmaViewerClose)),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}

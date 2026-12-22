@@ -22,6 +22,7 @@ import 'package:get/get.dart';
 import 'package:get/get_rx/src/rx_workers/utils/debouncer.dart';
 import 'package:provider/provider.dart';
 import 'package:uni_links/uni_links.dart';
+import 'package:flutter_hbb/pemma/pemma_logic.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:uuid/uuid.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
@@ -1157,6 +1158,8 @@ Widget createDialogContent(String text) {
         ..onTap = () {
           String linkText = match.group(0) ?? '';
           linkText = linkText.replaceAll(RegExp(r'[.,;!?]+$'), '');
+          // Pemma Support: nothing a host writes opens a link in the viewer.
+          if (kPemmaViewerMode) return;
           launchUrl(Uri.parse(linkText));
         },
     ));
@@ -1244,7 +1247,7 @@ void msgBox(SessionID sessionId, String type, String title, String text,
   }
 
   jumplink() {
-    if (link.startsWith('http')) {
+    if (!kPemmaViewerMode && link.startsWith('http')) {
       launchUrl(Uri.parse(link));
     }
   }
@@ -2196,7 +2199,6 @@ Future<bool> initUniLinks() async {
   // check cold boot
   try {
     final initialLink = await getInitialLink();
-    print("initialLink: $initialLink");
     if (initialLink == null || initialLink.isEmpty) {
       return false;
     }
@@ -2223,7 +2225,6 @@ StreamSubscription? listenUniLinks({handleByFlutter = true}) {
   }
 
   final sub = uriLinkStream.listen((Uri? uri) {
-    debugPrint("A uri was received: $uri. handleByFlutter $handleByFlutter");
     if (uri != null) {
       if (handleByFlutter) {
         handleUriLink(uri: uri);
@@ -2234,7 +2235,7 @@ StreamSubscription? listenUniLinks({handleByFlutter = true}) {
       print("uni listen error: uri is empty.");
     }
   }, onError: (err) {
-    print("uni links error: $err");
+    print("uni links error");
   });
   return sub;
 }
@@ -3061,6 +3062,8 @@ int versionCmp(String v1, String v2) {
 }
 
 String getWindowName({WindowType? overrideType}) {
+  // Pemma Support: the viewer's windows are all "Pemma Support — <salon PC>".
+  if (kPemmaViewerMode) return kPemmaViewerTitle;
   final name = bind.mainGetAppNameSync();
   switch (overrideType ?? kWindowType) {
     case WindowType.Main:
@@ -3080,6 +3083,7 @@ String getWindowName({WindowType? overrideType}) {
 }
 
 String getWindowNameWithId(String id, {WindowType? overrideType}) {
+  if (kPemmaViewerMode) return kPemmaViewerTitle;
   return "${DesktopTab.tablabelGetter(id).value} - ${getWindowName(overrideType: overrideType)}";
 }
 
@@ -3338,6 +3342,15 @@ Widget buildErrorBanner(BuildContext context,
 }
 
 String getDesktopTabLabel(String peerId, String alias) {
+  // Pemma Support: a viewer's tab says the salon PC's name, never the session id.
+  if (kPemmaViewerMode) {
+    try {
+      final config = jsonDecode(bind.mainGetPeerSync(id: peerId));
+      final name = config['info']['hostname'];
+      if (name is String && pemmaSafeName(name).isNotEmpty) return pemmaSafeName(name);
+    } catch (_) {}
+    return kPemmaViewerPlaceholderName;
+  }
   String label = alias.isEmpty ? peerId : alias;
   try {
     String peer = bind.mainGetPeerSync(id: peerId);

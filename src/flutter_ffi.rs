@@ -1149,6 +1149,64 @@ pub fn main_get_app_name() -> String {
     get_app_name()
 }
 
+/// Pemma Support: the banner's window calls this every second; the banner process vouches for its
+/// window to the host only while it does.
+pub fn pemma_banner_beat() -> SyncReturn<bool> {
+    // The banner vouches for itself only while it is where the person at the PC is looking.
+    #[cfg(windows)]
+    if !crate::pemma::banner_is_in_view() {
+        return SyncReturn(false);
+    }
+    crate::pemma::banner_ui_beat();
+    SyncReturn(true)
+}
+
+/// The staff viewer, for its window (Pemma Support). Each returns text, never the key:
+/// `ok:<session id>`, `error:<sentence>` (or `error:` when there is nothing to open).
+fn pemma_opened(opened: crate::pemma_viewer::Opened) -> String {
+    use crate::pemma_viewer::Opened;
+    match opened {
+        Opened::Session(id) => format!("ok:{}", id),
+        Opened::Refused(sentence) => format!("error:{}", sentence),
+        Opened::Nothing => "error:".to_owned(),
+    }
+}
+
+/// Opens the link this process was started with.
+pub fn pemma_viewer_open_pending() -> SyncReturn<String> {
+    SyncReturn(pemma_opened(crate::pemma_viewer::open_pending()))
+}
+
+/// Opens a link that arrived while the program was running (macOS).
+pub fn pemma_viewer_open_link(link: String) -> SyncReturn<String> {
+    SyncReturn(pemma_opened(crate::pemma_viewer::open_link(&link)))
+}
+
+/// What the window says when the session is over; empty while it is not.
+pub fn pemma_viewer_end_reason(id: String) -> SyncReturn<String> {
+    SyncReturn(crate::pemma_viewer::end_reason(&id))
+}
+
+/// Turns the text clipboard on or off, both ways, for one session. It starts every session off.
+pub fn pemma_viewer_set_clipboard(id: String, on: bool) -> SyncReturn<bool> {
+    crate::pemma_viewer::set_clipboard_shared(&id, on);
+    // The monitor reads and sends the clipboard only while some session requires it.
+    #[cfg(not(target_os = "ios"))]
+    crate::flutter::update_text_clipboard_required();
+    SyncReturn(crate::pemma_viewer::clipboard_shared(&id))
+}
+
+/// Whether the clipboard is shared for this session.
+pub fn pemma_viewer_clipboard(id: String) -> SyncReturn<bool> {
+    SyncReturn(crate::pemma_viewer::clipboard_shared(&id))
+}
+
+/// The window closed.
+pub fn pemma_viewer_stop(id: String) -> SyncReturn<bool> {
+    crate::pemma_viewer::stop(&id);
+    SyncReturn(true)
+}
+
 pub fn main_get_app_name_sync() -> SyncReturn<String> {
     SyncReturn(get_app_name())
 }

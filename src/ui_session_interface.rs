@@ -189,6 +189,8 @@ impl SessionPermissionConfig {
             && *self.server_keyboard_enabled.read().unwrap()
             && !self.lc.read().unwrap().disable_clipboard.v
             && !self.lc.read().unwrap().view_only.v
+            // Pemma Support: a viewer shares the clipboard only when the staff member has said so.
+            && crate::pemma_viewer::text_clipboard_allowed(self.lc.read().unwrap().get_id())
     }
 
     #[cfg(feature = "unix-file-copy-paste")]
@@ -198,6 +200,8 @@ impl SessionPermissionConfig {
             && *self.server_file_transfer_enabled.read().unwrap()
             && lc.enable_file_copy_paste.v
             && !lc.view_only.v
+            // Pemma Support: never, in a viewer.
+            && crate::pemma_viewer::file_clipboard_allowed()
     }
 }
 
@@ -428,6 +432,8 @@ impl<T: InvokeUiSession> Session<T> {
             && *self.server_keyboard_enabled.read().unwrap()
             && !self.lc.read().unwrap().disable_clipboard.v
             && !self.lc.read().unwrap().view_only.v
+            // Pemma Support: a viewer shares the clipboard only when the staff member has said so.
+            && crate::pemma_viewer::text_clipboard_allowed(self.lc.read().unwrap().get_id())
     }
 
     #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
@@ -437,6 +443,8 @@ impl<T: InvokeUiSession> Session<T> {
             && *self.server_file_transfer_enabled.read().unwrap()
             && lc.enable_file_copy_paste.v
             && !lc.view_only.v
+            // Pemma Support: never, in a viewer.
+            && crate::pemma_viewer::file_clipboard_allowed()
     }
 
     #[cfg(feature = "flutter")]

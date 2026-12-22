@@ -50,6 +50,11 @@ screencapturekit = ["cpal/screencapturekit"]
 # `--server` as its child, so the listener, gate and handoff can be exercised on a Linux box.
 # Not enabled in any build that ships.
 pemma-dev-service = []
+# Test builds of the staff viewer: allows `localhost` as the server over plain WebSocket. Off in every
+# shipped build.
+pemma-dev-viewer = ["pemma-viewer/dev"]
+# A build that also connects to Pemma's development holder (`pipe.pemma.ai`). Off in every shipped build.
+pemma-dev-server = ["pemma-viewer/dev-server"]
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
@@ -59,6 +64,7 @@ scrap = { path = "libs/scrap", features = ["wayland"] }
 hbb_common = { path = "libs/hbb_common", features = ["webrtc"] }
 base = { path = "libs/base" }
 pemma-gate = { path = "libs/pemma-gate" }
+pemma-viewer = { path = "libs/pemma-viewer" }
 serde_derive = "1.0"
 serde = "1.0"
 serde_json = "1.0"
@@ -222,7 +228,7 @@ jni = "0.21"
 android-wakelock = { git = "https://github.com/rustdesk-org/android-wakelock" }
 
 [workspace]
-members = ["libs/scrap", "libs/hbb_common", "libs/base", "libs/enigo", "libs/clipboard", "libs/virtual_display", "libs/virtual_display/dylib", "libs/portable", "libs/remote_printer", "libs/pemma-gate"]
+members = ["libs/scrap", "libs/hbb_common", "libs/base", "libs/enigo", "libs/clipboard", "libs/virtual_display", "libs/virtual_display/dylib", "libs/portable", "libs/remote_printer", "libs/pemma-gate", "libs/pemma-viewer"]
 exclude = ["vdi/host"]
 
 # Patch libxdo-sys to use a stub implementation that doesn't require libxdo
@@ -282,7 +288,9 @@ os-version = "0.2"
 [dev-dependencies]
 hound = "3.5"
 docopt = "1.1"
-tokio = { version = "1.44", features = ["test-util"] }
+tokio = { version = "1.44", features = ["test-util", "macros", "rt"] }
+# The viewer's stand-in for Pemma's server, for the tests only (it also lets a test link name localhost).
+pemma-viewer = { path = "libs/pemma-viewer", features = ["dev"] }
 
 [package.metadata.bundle]
 name = "Pemma Support"

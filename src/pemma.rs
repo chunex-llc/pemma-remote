@@ -42,7 +42,212 @@ pub fn refuse_elevation<T>(what: &str) -> hbb_common::ResultType<T> {
     hbb_common::bail!("Pemma Support never elevates itself ({})", what)
 }
 
-pub use pemma_gate::commands::{arguments_allowed, shows_a_window};
+pub use pemma_gate::commands::{is_viewer_launch, shows_a_window, viewer_may_run};
+
+/// When the banner's window last said it was running (the second counter of the process), for
+/// `banner_ui_alive`. Starts at zero: the window has until `BANNER_UI_STALE_SECS` to start.
+static BANNER_UI_BEAT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static BANNER_CLOCK: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+/// How long the banner's window may go without a beat before the process stops vouching for it.
+pub const BANNER_UI_STALE_SECS: u64 = 3;
+
+fn banner_clock_secs() -> u64 {
+    BANNER_CLOCK.get_or_init(std::time::Instant::now).elapsed().as_secs()
+}
+
+/// Called by the banner's window every second (through the bridge): it is running.
+pub fn banner_ui_beat() {
+    BANNER_UI_BEAT.store(banner_clock_secs(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the banner's window has beaten lately. The banner process sends its heartbeat to the
+/// host only while this is true, so a process that is suspended *or* whose window hangs goes silent
+/// and the host ends the session.
+pub fn banner_ui_alive() -> bool {
+    let now = banner_clock_secs();
+    now.saturating_sub(BANNER_UI_BEAT.load(std::sync::atomic::Ordering::Relaxed)) <= BANNER_UI_STALE_SECS
+}
+
+/// Whether the banner is where the person at the PC is looking, which is what it has to be for the
+/// banner to say it is alive (Windows). It is not if the input desktop is not the one this window is
+/// on (someone made and switched to another desktop), or if no visible window of this process is on
+/// the current virtual desktop (someone moved it, or switched to another one). The desktop that
+/// holds a UAC prompt, the lock screen or Ctrl+Alt+Del cannot be opened by a user's process; the
+/// banner cannot be shown there and is not asked to be, so that does not count against it.
+#[cfg(windows)]
+pub fn banner_is_in_view() -> bool {
+    use winapi::um::processthreadsapi::{GetCurrentProcessId, GetCurrentThreadId};
+    use winapi::um::winuser::{
+        CloseDesktop, EnumWindows, GetThreadDesktop, GetUserObjectInformationW, GetWindowThreadProcessId,
+        IsWindowVisible, OpenInputDesktop, UOI_NAME,
+    };
+    unsafe fn desktop_name(desktop: winapi::shared::minwindef::LPVOID) -> Option<String> {
+        let mut buffer = [0u16; 256];
+        let mut needed = 0u32;
+        if GetUserObjectInformationW(desktop, UOI_NAME as i32, buffer.as_mut_ptr() as _, (buffer.len() * 2) as u32, &mut needed) == 0 {
+            return None;
+        }
+        Some(String::from_utf16_lossy(&buffer[..(needed as usize / 2).saturating_sub(1)]))
+    }
+    unsafe extern "system" fn collect(
+        window: winapi::shared::windef::HWND,
+        found: winapi::shared::minwindef::LPARAM,
+    ) -> winapi::shared::minwindef::BOOL {
+        let found = &mut *(found as *mut Vec<usize>);
+        let mut process = 0u32;
+        GetWindowThreadProcessId(window, &mut process);
+        if process == GetCurrentProcessId() && IsWindowVisible(window) != 0 {
+            found.push(window as usize);
+        }
+        1
+    }
+    unsafe {
+        // DESKTOP_READOBJECTS
+        let input = OpenInputDesktop(0, 0, 0x0001);
+        if !input.is_null() {
+            let mine = desktop_name(GetThreadDesktop(GetCurrentThreadId()) as _);
+            let theirs = desktop_name(input as _);
+            CloseDesktop(input);
+            // Hidden only if the input desktop is one we could open, is not ours, and is not one
+            // the system itself shows (the logon and lock desktop, the screen saver's).
+            let system_desktop = theirs.as_deref().map_or(false, |name| {
+                ["winlogon", "screen-saver", "disconnect"]
+                    .iter()
+                    .any(|system| name.eq_ignore_ascii_case(system))
+            });
+            if mine.is_none() || (mine != theirs && !system_desktop) {
+                return false;
+            }
+        }
+        let mut windows: Vec<usize> = Vec::new();
+        EnumWindows(Some(collect), &mut windows as *mut Vec<usize> as _);
+        if windows.is_empty() {
+            return false;
+        }
+        use windows::Win32::{
+            Foundation::HWND,
+            System::Com::{CoCreateInstance, CLSCTX_ALL},
+            UI::Shell::{IVirtualDesktopManager, VirtualDesktopManager},
+        };
+        // COM is made ready for this call (the window's thread may or may not have it), and left as
+        // it was found. The first thing that goes wrong is logged once.
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+        let initialised = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let manager: windows::core::Result<IVirtualDesktopManager> =
+            CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_ALL);
+        let result = match manager {
+            // Fails open: with no answer to ask for (an older Windows, or COM refusing), the desktop
+            // test above is all there is.
+            Err(error) => {
+                static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    log::warn!("Pemma Support: cannot ask for the virtual desktop: {}", error);
+                }
+                true
+            }
+            Ok(manager) => windows.iter().any(|w| {
+                match manager.IsWindowOnCurrentVirtualDesktop(HWND(*w as *mut _)) {
+                    Ok(on) => on.as_bool(),
+                    Err(error) => {
+                        static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                        if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                            log::warn!("Pemma Support: the virtual desktop answered with an error: {}", error);
+                        }
+                        true
+                    }
+                }
+            }),
+        };
+        if initialised {
+            CoUninitialize();
+        }
+        result
+    }
+}
+
+/// The banner this host started for this session: its process id, and the handle that keeps the id
+/// from being reused (Windows). The host accepts a banner only from this process.
+#[cfg(windows)]
+static BANNER_PROCESS: std::sync::Mutex<Option<(u32, isize)>> = std::sync::Mutex::new(None);
+
+/// Called with the process handle `LaunchProcessWin` returned for the banner the host just started.
+#[cfg(windows)]
+pub fn banner_started(handle: *mut std::ffi::c_void) {
+    use winapi::um::{handleapi::CloseHandle, processthreadsapi::GetProcessId};
+    if handle.is_null() {
+        return;
+    }
+    let pid = unsafe { GetProcessId(handle as _) };
+    if let Ok(mut slot) = BANNER_PROCESS.lock() {
+        if let Some((_, old)) = slot.replace((pid, handle as isize)) {
+            unsafe { CloseHandle(old as _) };
+        }
+    }
+}
+
+/// The process id of the banner this host started, if it did.
+#[cfg(windows)]
+pub fn banner_pid() -> Option<u32> {
+    BANNER_PROCESS.lock().ok().and_then(|slot| slot.map(|(pid, _)| pid))
+}
+
+/// What the host's error says when the process serving the banner's pipe is one it did not start.
+pub const STRAY_BANNER: &str = "stray banner: ";
+
+/// Whether the banner this host started is still running (Windows): its process has not exited. The
+/// host starts another only when it is not.
+#[cfg(windows)]
+pub fn banner_running() -> bool {
+    use winapi::um::synchapi::WaitForSingleObject;
+    const WAIT_TIMEOUT: u32 = 0x102;
+    BANNER_PROCESS
+        .lock()
+        .ok()
+        .and_then(|slot| *slot)
+        .map_or(false, |(_, handle)| unsafe { WaitForSingleObject(handle as _, 0) } == WAIT_TIMEOUT)
+}
+
+/// Ends a banner process the host did not start (one left from before the host was restarted, or
+/// one somebody else made), so the host can start its own.
+#[cfg(windows)]
+pub fn end_stray_banner(pid: u32) {
+    use winapi::um::{
+        handleapi::CloseHandle,
+        processthreadsapi::{GetProcessId, OpenProcess, TerminateProcess},
+        winbase::QueryFullProcessImageNameW,
+    };
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    unsafe {
+        // The handle first; then, holding it, what it is: a process with this id that runs this
+        // program's own image. An id the system has since given to another program is left alone.
+        let process = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return;
+        }
+        let mut buffer = [0u16; 1024];
+        let mut length = buffer.len() as u32;
+        let is_ours = GetProcessId(process) == pid
+            && QueryFullProcessImageNameW(process, 0, buffer.as_mut_ptr(), &mut length) != 0
+            && std::env::current_exe().ok().map_or(false, |own| {
+                String::from_utf16_lossy(&buffer[..length as usize]).eq_ignore_ascii_case(&own.to_string_lossy())
+            });
+        if is_ours && banner_pid() != Some(pid) {
+            TerminateProcess(process, 1);
+        }
+        CloseHandle(process);
+    }
+}
+
+/// The commands this build acts on: the common list, plus the development service of a test build
+/// on Unix (which no shipped build has).
+pub fn arguments_allowed(args: &[String]) -> bool {
+    #[cfg(all(unix, feature = "pemma-dev-service"))]
+    let extra: &[&str] = &["--pemma-service"];
+    #[cfg(not(all(unix, feature = "pemma-dev-service")))]
+    let extra: &[&str] = &[];
+    pemma_gate::commands::arguments_allowed_with(args, extra)
+}
 
 /// Whether a privileged process (the service, the per-session host) may run from where this
 /// program is. On Windows the program runs from a folder it unpacked into, and that folder must be
@@ -345,8 +550,11 @@ async fn admitted(server: ServerPtr, stream: hbb_common::tokio::net::TcpStream, 
 /// decision to RustDesk, which is for the options that are not Pemma's to restrict.
 ///
 /// On: keyboard and mouse, clipboard, file transfer, terminal, and the controller's tools on an
-/// installed service (restart, recording, block input, privacy mode).
-/// Off: tunnels, camera, printer, audio.
+/// installed service (restart, recording).
+/// Off: tunnels, camera, printer, audio, **privacy mode and block input**. The salon must always be
+/// able to see the banner and press Disconnect, and neither belongs to what the tool is for
+/// (screen, input, clipboard, file transfer, terminal): privacy mode would hide the screen from the
+/// person at the PC, and block input would take their mouse and keyboard.
 pub fn permission(option: &str) -> Option<bool> {
     match option {
         keys::OPTION_ENABLE_KEYBOARD
@@ -354,10 +562,10 @@ pub fn permission(option: &str) -> Option<bool> {
         | keys::OPTION_ENABLE_FILE_TRANSFER
         | keys::OPTION_ENABLE_TERMINAL
         | keys::OPTION_ENABLE_REMOTE_RESTART
-        | keys::OPTION_ENABLE_RECORD_SESSION
-        | keys::OPTION_ENABLE_BLOCK_INPUT
-        | keys::OPTION_ENABLE_PRIVACY_MODE => Some(true),
-        keys::OPTION_ENABLE_TUNNEL
+        | keys::OPTION_ENABLE_RECORD_SESSION => Some(true),
+        keys::OPTION_ENABLE_BLOCK_INPUT
+        | keys::OPTION_ENABLE_PRIVACY_MODE
+        | keys::OPTION_ENABLE_TUNNEL
         | keys::OPTION_ENABLE_CAMERA
         | keys::OPTION_ENABLE_REMOTE_PRINTER
         | keys::OPTION_ENABLE_AUDIO => Some(false),
@@ -387,6 +595,8 @@ mod tests {
             keys::OPTION_ENABLE_CAMERA,
             keys::OPTION_ENABLE_REMOTE_PRINTER,
             keys::OPTION_ENABLE_AUDIO,
+            keys::OPTION_ENABLE_BLOCK_INPUT,
+            keys::OPTION_ENABLE_PRIVACY_MODE,
         ] {
             assert_eq!(permission(off), Some(false), "{off}");
         }
@@ -478,6 +688,39 @@ mod tests {
     }
 
     #[test]
+    fn privacy_mode_and_block_input_cannot_be_asked_for_or_switched_on() {
+        use base::message_proto::{
+            message::Union, misc, option_message::BoolOption, Message, Misc, OptionMessage,
+            TogglePrivacyMode,
+        };
+        let option = |f: &dyn Fn(&mut OptionMessage)| {
+            let mut o = OptionMessage::new();
+            f(&mut o);
+            let mut m = Misc::new();
+            m.union = Some(misc::Union::Option(o));
+            let mut msg = Message::new();
+            msg.union = Some(Union::Misc(m));
+            msg
+        };
+        assert!(!remote_message_allowed(&option(&|o| o.privacy_mode = BoolOption::Yes.into())));
+        assert!(!remote_message_allowed(&option(&|o| o.block_input = BoolOption::Yes.into())));
+        // Off, and an ordinary options message (quality, clipboard), are fine.
+        assert!(remote_message_allowed(&option(&|o| o.privacy_mode = BoolOption::No.into())));
+        assert!(remote_message_allowed(&option(&|o| o.block_input = BoolOption::No.into())));
+        assert!(remote_message_allowed(&option(&|o| o.disable_clipboard = BoolOption::Yes.into())));
+        let mut m = Misc::new();
+        m.union = Some(misc::Union::TogglePrivacyMode(TogglePrivacyMode::new()));
+        let mut toggle = Message::new();
+        toggle.union = Some(Union::Misc(m));
+        assert!(!remote_message_allowed(&toggle));
+        // The connection window cannot switch either on.
+        assert!(!switch_allowed("privacy_mode", true));
+        assert!(!switch_allowed("block_input", true));
+        assert!(switch_allowed("privacy_mode", false));
+        assert!(!PRIVACY_MODE_AVAILABLE);
+    }
+
+    #[test]
     fn voice_call_and_audio_are_not_allowed_in_a_remote_session() {
         use base::message_proto::{message::Union, AudioFrame, Message, VoiceCallRequest};
         let mut call = Message::new();
@@ -508,7 +751,10 @@ pub const GATE_IS_AUTHORISATION: bool = true;
 /// Messages of a remote-control session that are not Pemma's to allow:
 /// - voice call (the peer's microphone to this PC, with its accept prompt) and the audio it carries;
 /// - "switch sides", which makes this PC run `--connect` to an address the peer names and so dial
-///   out on the peer's say (the response half is refused with it).
+///   out on the peer's say (the response half is refused with it);
+/// - privacy mode and block input, asked for or switched on: they would hide the screen from, or
+///   take the mouse and keyboard of, the person at the PC (the banner and Disconnect must always be
+///   reachable).
 pub fn remote_message_allowed(msg: &base::message_proto::Message) -> bool {
     use base::message_proto::{message::Union, misc};
     match &msg.union {
@@ -516,13 +762,27 @@ pub fn remote_message_allowed(msg: &base::message_proto::Message) -> bool {
         | Some(Union::VoiceCallResponse(_))
         | Some(Union::AudioFrame(_))
         | Some(Union::SwitchSidesResponse(_)) => false,
-        Some(Union::Misc(m)) => !matches!(
-            m.union,
-            Some(misc::Union::SwitchSidesRequest(_)) | Some(misc::Union::SwitchBack(_))
-        ),
+        Some(Union::Misc(m)) => match &m.union {
+            Some(misc::Union::SwitchSidesRequest(_))
+            | Some(misc::Union::SwitchBack(_))
+            | Some(misc::Union::TogglePrivacyMode(_)) => false,
+            Some(misc::Union::Option(o)) => !asks_for_privacy_or_block(o),
+            _ => true,
+        },
         _ => true,
     }
 }
+
+/// Whether an options message switches privacy mode or block input on (off is harmless, and a
+/// viewer's ordinary options message leaves both unset).
+pub fn asks_for_privacy_or_block(o: &base::message_proto::OptionMessage) -> bool {
+    use base::message_proto::option_message::BoolOption;
+    o.privacy_mode.enum_value() == Ok(BoolOption::Yes)
+        || o.block_input.enum_value() == Ok(BoolOption::Yes)
+}
+
+/// Whether the host says it can do privacy mode: it cannot, so the viewer shows no such control.
+pub const PRIVACY_MODE_AVAILABLE: bool = false;
 
 /// The avatar a peer sends in its login. It reaches the connection window, which draws a
 /// `http(s)://` value by fetching it, so only an inline `data:` image is kept.
@@ -552,6 +812,8 @@ pub fn switch_allowed(name: &str, enabled: bool) -> bool {
         "camera" => keys::OPTION_ENABLE_CAMERA,
         "tunnel" => keys::OPTION_ENABLE_TUNNEL,
         "remote_printer" => keys::OPTION_ENABLE_REMOTE_PRINTER,
+        "block_input" => keys::OPTION_ENABLE_BLOCK_INPUT,
+        "privacy_mode" => keys::OPTION_ENABLE_PRIVACY_MODE,
         _ => return true,
     };
     permission(option) != Some(false)

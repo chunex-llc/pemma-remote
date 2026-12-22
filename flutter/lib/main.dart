@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:async';
 import 'dart:io';
 
@@ -9,6 +10,8 @@ import 'package:flutter_hbb/common/widgets/overlay.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_tab_page.dart';
 import 'package:flutter_hbb/desktop/pages/install_page.dart';
 import 'package:flutter_hbb/pemma/pemma.dart';
+import 'package:flutter_hbb/pemma/pemma_logic.dart';
+import 'package:flutter_hbb/pemma/pemma_viewer.dart';
 import 'package:flutter_hbb/desktop/pages/server_page.dart';
 import 'package:flutter_hbb/desktop/screen/desktop_file_transfer_screen.dart';
 import 'package:flutter_hbb/desktop/screen/desktop_view_camera_screen.dart';
@@ -39,26 +42,70 @@ Future<void> main(List<String> args) async {
   earlyAssert();
   WidgetsFlutterBinding.ensureInitialized();
 
-  debugPrint("launch args: $args");
+  // Not printed when it is a viewer: the arguments may carry a link, and a link carries a key.
+  if (!args.contains('--view')) debugPrint("launch args: $args");
   kBootArgs = List.from(args);
 
   if (!isDesktop) {
     runMobileApp();
     return;
   }
-  // Pemma Support: there is no `multi_window` route from the command line (upstream's way to open
-  // a viewer window), so nothing can ask this program for a viewer, file transfer or terminal.
-  if (args.isNotEmpty && args.first == '--cm') {
+  // The windows the viewer makes (the remote screen, file transfer, terminal) are started by the
+  // plugin with `multi_window` arguments, which a command line could say too. Only a process that
+  // is a viewer takes them: anything else, a command line included, gets the small window.
+  if (args.isNotEmpty && args.first == 'multi_window' && pemmaViewerModeFromProcess()) {
+    kPemmaViewerMode = true;
+    kWindowId = int.parse(args[1]);
+    stateGlobal.setWindowId(kWindowId!);
+    if (!isMacOS) {
+      WindowController.fromWindowId(kWindowId!).showTitleBar(false);
+    }
+    final argument = args[2].isEmpty
+        ? <String, dynamic>{}
+        : jsonDecode(args[2]) as Map<String, dynamic>;
+    int type = argument['type'] ?? -1;
+    argument['windowId'] = kWindowId;
+    kWindowType = type.windowType;
+    switch (kWindowType) {
+      case WindowType.RemoteDesktop:
+        desktopType = DesktopType.remote;
+        runMultiWindow(argument, kAppTypeDesktopRemote);
+        break;
+      case WindowType.FileTransfer:
+        desktopType = DesktopType.fileTransfer;
+        runMultiWindow(argument, kAppTypeDesktopFileTransfer);
+        break;
+      case WindowType.Terminal:
+        desktopType = DesktopType.terminal;
+        runMultiWindow(argument, kAppTypeDesktopTerminal);
+        break;
+      default:
+        // The viewer has no camera or port-forward window.
+        exit(0);
+    }
+  } else if (args.isNotEmpty && args.first == '--cm') {
     debugPrint("--cm started");
     desktopType = DesktopType.cm;
     await windowManager.ensureInitialized();
     runConnectionManagerScreen();
+  } else if (args.isNotEmpty && args.first == '--view') {
+    // The staff viewer. (The launch arguments are not printed: a link carries a key.)
+    desktopType = DesktopType.main;
+    await windowManager.ensureInitialized();
+    await initEnv(kAppTypeMain);
+    await runPemmaViewer();
   } else {
     desktopType = DesktopType.main;
     await windowManager.ensureInitialized();
     // Pemma Support: the program a salon opens is one small window, with nothing to operate.
     // It starts no service, takes no connection and has no settings.
     await initEnv(kAppTypeMain);
+    // On a Mac the app is opened for a Remote link (there is no command line): it is the viewer.
+    final link = await pemmaInitialViewerLink();
+    if (link != null) {
+      await runPemmaViewer(link: link);
+      return;
+    }
     await runPemmaHome(showAbout: args.contains('--about'));
     // Never true: no command line is this long (Windows allows 32 767 characters). It only keeps
     // upstream's screens in the build. With them dropped, Flutter 3.44's AOT snapshot compiler
@@ -68,7 +115,6 @@ Future<void> main(List<String> args) async {
       runMainApp(true);
       runInstallPage();
       runApp(const DesktopServerPage());
-      runMultiWindow(<String, dynamic>{}, kAppTypeDesktopRemote);
     }
   }
 }

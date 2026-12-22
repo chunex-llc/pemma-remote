@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/desktop/pages/remote_tab_page.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
+import 'package:flutter_hbb/pemma/pemma_viewer.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 import 'package:provider/provider.dart';
 
@@ -27,8 +28,11 @@ class DesktopRemoteScreen extends StatelessWidget {
           // Set transparent background for padding the resize area out of the flutter view.
           // This allows the wallpaper goes through our resize area. (Linux only now).
           backgroundColor: isLinux ? Colors.transparent : null,
-          body: ConnectionTabPage(
-            params: params,
+          body: PemmaViewerGuard(
+            id: params['id'] as String?,
+            child: ConnectionTabPage(
+              params: params,
+            ),
           ),
         ));
   }

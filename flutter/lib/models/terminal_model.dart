@@ -1,3 +1,5 @@
+import 'package:flutter_hbb/pemma/pemma_logic.dart';
+import 'terminal_viewer_permission.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'package:desktop_multi_window/desktop_multi_window.dart';
@@ -162,12 +164,16 @@ class TerminalModel with ChangeNotifier {
     terminal = RustDeskTerminal(
       maxLines: 10000,
       onClipboardWrite: writeTerminalClipboard,
-      clipboardWritePermission: () => terminalClipboardWritePermission(
-        bind.mainGetLocalOption(key: kOptionAllowTerminalClipboardWrite),
-        remoteClipboardEnabled:
-            parent.ffiModel.permissions['clipboard'] != false,
-        canRequestConsent: onClipboardWriteBlocked != null,
-      ),
+      clipboardWritePermission: () => kPemmaViewerMode
+          // Pemma Support: in the viewer, exactly the session's "Share clipboard".
+          ? pemmaViewerTerminalClipboardPermission(
+              bind.pemmaViewerClipboard(id: parent.id))
+          : terminalClipboardWritePermission(
+              bind.mainGetLocalOption(key: kOptionAllowTerminalClipboardWrite),
+              remoteClipboardEnabled:
+                  parent.ffiModel.permissions['clipboard'] != false,
+              canRequestConsent: onClipboardWriteBlocked != null,
+            ),
       onClipboardWriteBlocked: (text) => onClipboardWriteBlocked?.call(text),
       onClipboardWriteSucceeded: (text) =>
           onClipboardWriteSucceeded?.call(text),
@@ -454,7 +460,8 @@ class TerminalModel with ChangeNotifier {
               .whereType<int>()
               .where((id) => !parent.terminalModels.containsKey(id))
               .toList();
-      if (kWindowId != null && persistentSessions.isNotEmpty) {
+      // Pemma Support: a host does not get to open terminal tabs on the staff member's screen.
+      if (!kPemmaViewerMode && kWindowId != null && persistentSessions.isNotEmpty) {
         DesktopMultiWindow.invokeMethod(
             kWindowId!,
             kWindowEventRestoreTerminalSessions,

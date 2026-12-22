@@ -98,6 +98,38 @@ pub fn move_aside(dir: &Path) -> std::io::Result<PathBuf> {
 /// What [`move_aside`] puts between a folder's name and the time: the leftovers are found by it.
 pub const ASIDE_MARK: &str = ".refused-";
 
+/// Whether `path` (a program a staff member runs on their own PC) is somewhere only that user,
+/// SYSTEM and Administrators can change: its folder, and the file itself. Registering the viewer's
+/// link scheme points the browser at this program, so a folder another account could write would
+/// let that account be run as the staff member.
+#[cfg(windows)]
+pub fn check_viewer_program(path: &Path) -> Result<(), String> {
+    // Not a network path, and not a drive that can be taken away or is someone else's.
+    let text = path.to_string_lossy();
+    if text.starts_with(r"\\") {
+        return Err(format!("{}: a network path", path.display()));
+    }
+    {
+        use winapi::um::fileapi::GetDriveTypeW;
+        let root: Vec<u16> = text.chars().take(3).collect::<String>().encode_utf16().chain(std::iter::once(0)).collect();
+        // DRIVE_FIXED
+        if unsafe { GetDriveTypeW(root.as_ptr()) } != 3 {
+            return Err(format!("{}: not on a fixed drive", path.display()));
+        }
+    }
+    let dir = path.parent().ok_or_else(|| "the program has no folder".to_owned())?;
+    // The folders above it too: whoever can rename one of them can swap the program.
+    for above in dir.ancestors().skip(1) {
+        if above.as_os_str().is_empty() {
+            continue;
+        }
+        owner::check_ancestor_for_user(above).map_err(|why| format!("{}: {}", above.display(), why))?;
+    }
+    owner::check_folder_for_user(dir).map_err(|why| format!("{}: {}", dir.display(), why))?;
+    let file = open_for_check(path).map_err(|e| format!("{}: cannot open: {}", path.display(), e))?;
+    owner::check_file_for_user(&file).map_err(|why| format!("{}: {}", path.display(), why))
+}
+
 /// What a folder must be to run privileged code from: a plain folder owned by SYSTEM or
 /// Administrators that no other account can change. Checks `dir` and the folder it is in.
 /// (Unix: root-owned and not writable by group or others.)
@@ -161,6 +193,52 @@ pub fn create_protected_dir(path: &Path) -> std::io::Result<()> {
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_staff_members_own_folder_is_a_place_to_register_the_viewer_from() {
+        // Their own temp folder: they can write it, nobody else can.
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("pemma-support-remote.exe");
+        std::fs::write(&program, b"x").unwrap();
+        let result = check_viewer_program(&program);
+        assert!(result.is_ok(), "{:?}", result);
+        // A folder made under ProgramData is writable by every user (it inherits that): no.
+        let shared = std::path::PathBuf::from(std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into()))
+            .join(format!("pemma-viewer-test-{}", std::process::id()));
+        std::fs::create_dir(&shared).unwrap();
+        let program = shared.join("pemma-support-remote.exe");
+        std::fs::write(&program, b"x").unwrap();
+        let refused = check_viewer_program(&program);
+        std::fs::remove_dir_all(&shared).ok();
+        assert!(refused.is_err(), "a folder every user can write was accepted");
+    }
+
+    #[test]
+    fn a_folder_under_program_files_is_a_place_to_register_the_viewer_from() {
+        // Made as an elevated administrator would (an installer's folder); skipped where this
+        // process cannot write there.
+        let base = std::path::PathBuf::from(std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into()));
+        let folder = base.join(format!("pemma-viewer-test-{}", std::process::id()));
+        if std::fs::create_dir(&folder).is_err() {
+            return;
+        }
+        let program = folder.join("pemma-support-remote.exe");
+        let written = std::fs::write(&program, b"x");
+        let result = written.map(|_| check_viewer_program(&program));
+        std::fs::remove_dir_all(&folder).ok();
+        if let Ok(result) = result {
+            assert!(result.is_ok(), "{:?}", result);
+        }
+    }
+
+    #[test]
+    fn a_network_path_or_a_removable_drive_is_not_a_place_to_register_the_viewer_from() {
+        let unc = std::path::Path::new(r"\\server\share\pemma-support-remote.exe");
+        let refused = check_viewer_program(unc);
+        assert!(refused.unwrap_err().contains("network"), "a network path was not refused as one");
+        let verbatim = std::path::Path::new(r"\\?\UNC\server\share\pemma-support-remote.exe");
+        assert!(check_viewer_program(verbatim).is_err());
+    }
 
     #[test]
     fn an_untrusted_folder_is_moved_aside_and_made_again() {

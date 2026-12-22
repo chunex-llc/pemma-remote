@@ -2217,7 +2217,7 @@ impl Connection<'_> {
         pi.username = username;
         pi.sas_enabled = sas_enabled;
         pi.features = Some(Features {
-            privacy_mode: privacy_mode::is_privacy_mode_supported(),
+            privacy_mode: crate::pemma::PRIVACY_MODE_AVAILABLE && privacy_mode::is_privacy_mode_supported(),
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             terminal,
             ..Default::default()
@@ -3034,22 +3034,41 @@ impl Connection<'_> {
         if let Some(p) = self.start_cm_ipc_para.take() {
             tokio::spawn(async move {
                 let tx_from_cm_clone = p.tx_from_cm.clone();
-                if let Err(err) = start_ipc(p.rx_to_cm, p.tx_from_cm).await {
+                let mut rx_to_cm = p.rx_to_cm;
+                let tx_from_cm = p.tx_from_cm;
+                // What the banner needs to know about this connection, kept so a banner started
+                // again (after a sign-out and sign-in) can be told.
+                let mut last_login: Option<Data> = None;
+                loop {
+                    let err = match start_ipc(&mut rx_to_cm, &tx_from_cm, &mut last_login).await {
+                        Ok(()) => break,
+                        Err(err) => err,
+                    };
                     log::warn!("ipc to connection manager exit: {}", err);
                     // Pemma Support: the banner is part of the session. When it goes away, whether
-                    // it could not start, was quit, or its end of the pipe closed, the session ends
-                    // (on macOS as well as Windows). The two exceptions are Windows-only: at the
-                    // login screen there is no desktop to show it on, and a PC with no explorer.exe
-                    // cannot start it.
+                    // it could not be started in time, stopped answering, was quit, or its end of
+                    // the connection closed for any reason, the session ends (on macOS as well as
+                    // Windows): the host sends itself a connection-manager error and closes it
+                    // (`CmErr` then `on_close`).
+                    //
+                    // At the login screen (a sign-out during the session) there is no desktop to
+                    // show it on: go back to waiting for a login, then start it again.
+                    if err.to_string() != "expected" && crate::platform::is_prelogin() {
+                        while crate::platform::is_prelogin() {
+                            sleep(1.).await;
+                        }
+                        continue;
+                    }
+                    // The one exception left: a PC with no explorer.exe cannot start the banner.
                     // https://github.com/rustdesk/rustdesk-server-pro/discussions/382#discussioncomment-10525725, cm may start failed
                     #[cfg(windows)]
-                    let banner_not_expected = crate::platform::is_prelogin()
-                        || err.to_string().contains(crate::platform::EXPLORER_EXE);
+                    let banner_not_expected = err.to_string().contains(crate::platform::EXPLORER_EXE);
                     #[cfg(not(windows))]
                     let banner_not_expected = false;
                     if !banner_not_expected && !crate::hbbs_http::sync::is_pro() {
                         allow_err!(tx_from_cm_clone.send(Data::CmErr(err.to_string())));
                     }
+                    break;
                 }
             });
             #[cfg(all(windows, feature = "flutter"))]
@@ -6692,26 +6711,49 @@ pub fn claim_pending_switch_sides_uuid(id: &str, uuid: &uuid::Uuid) -> bool {
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 // IPC bootstrap summary:
 // - Start CM when missing, then bridge bidirectional messages between this task and CM IPC.
-async fn start_ipc(
-    mut rx_to_cm: mpsc::UnboundedReceiver<ipc::Data>,
-    tx_from_cm: mpsc::UnboundedSender<ipc::Data>,
-) -> ResultType<()> {
+/// How long the banner has to start and connect, from the moment the session is authorised (or,
+/// at the login screen, from the moment someone logs in).
+const BANNER_START_SECS: u64 = 5;
+/// How long the banner may be silent before the session ends. It sends a beat every second while
+/// its window is alive (`pemma::banner_ui_alive`).
+const BANNER_SILENCE_SECS: u64 = 5;
+
+/// Starts the banner (the connection manager's window) if it is not running, and connects to it.
+async fn connect_banner() -> ResultType<ipc::ClientConnection> {
     use hbb_common::anyhow::anyhow;
 
-    loop {
-        if !crate::platform::is_prelogin() {
-            break;
-        }
-        sleep(1.).await;
-    }
     let mut stream = None;
-    if let Ok(s) = crate::ipc::connect(1000, "_cm").await {
-        stream = Some(s);
+    match crate::ipc::connect(1000, "_cm").await {
+        Ok(s) => stream = Some(s),
+        Err(error) => {
+            // A banner this host did not start is serving the pipe: it is ended, and the host
+            // starts its own below.
+            #[cfg(windows)]
+            if let Some(pid) = error
+                .to_string()
+                .strip_prefix(crate::pemma::STRAY_BANNER)
+                .and_then(|pid| pid.parse::<u32>().ok())
+            {
+                log::warn!("ending a banner this host did not start");
+                crate::pemma::end_stray_banner(pid);
+                sleep(0.5).await;
+            }
+            let _ = error;
+        }
     }
+    // Pemma Support: a banner this host started and that has not exited is the one to connect to; a
+    // second one is never started beside it (two connections close together, or a slow start).
+    #[cfg(windows)]
+    let already_running = crate::pemma::banner_running();
+    #[cfg(not(windows))]
+    let already_running = false;
     if stream.is_none() {
         let args = vec!["--cm"];
         let run_done;
-        if crate::platform::is_root() {
+        if already_running {
+            // Nothing is started: the one that is running is connected to, below.
+            run_done = true;
+        } else if crate::platform::is_root() {
             let mut res = Ok(None);
             for _ in 0..10 {
                 #[cfg(not(any(target_os = "linux")))]
@@ -6728,6 +6770,13 @@ async fn start_ipc(
                     break;
                 }
                 log::error!("Failed to run cm: {res:?}");
+                // No explorer.exe: it will not appear in the seconds there are. Say so at once.
+                #[cfg(windows)]
+                if let Err(e) = &res {
+                    if e.to_string().contains(crate::platform::EXPLORER_EXE) {
+                        break;
+                    }
+                }
                 sleep(1.).await;
             }
             if let Some(task) = res? {
@@ -6752,11 +6801,39 @@ async fn start_ipc(
             }
         }
     }
-    if stream.is_none() {
-        bail!("Failed to connect to connection manager");
+    stream.ok_or(anyhow!("Failed to connect to connection manager"))
+}
+
+async fn start_ipc(
+    rx_to_cm: &mut mpsc::UnboundedReceiver<ipc::Data>,
+    tx_from_cm: &mpsc::UnboundedSender<ipc::Data>,
+    last_login: &mut Option<ipc::Data>,
+) -> ResultType<()> {
+    use hbb_common::anyhow::anyhow;
+    use time::{sleep_until, Duration, Instant};
+
+    loop {
+        if !crate::platform::is_prelogin() {
+            break;
+        }
+        sleep(1.).await;
+    }
+    // The banner must be up within BANNER_START_SECS of the authorisation.
+    let mut stream = match tokio::time::timeout(
+        Duration::from_secs(BANNER_START_SECS),
+        connect_banner(),
+    )
+    .await
+    {
+        Ok(stream) => stream?,
+        Err(_) => bail!("the banner did not start within {} seconds", BANNER_START_SECS),
+    };
+    // A banner started again is told who is connected.
+    if let Some(login) = last_login.clone() {
+        stream.send(&login).await?;
     }
 
-    let mut stream = stream.ok_or(anyhow!("none stream"))?;
+    let mut last_beat = Instant::now();
     loop {
         tokio::select! {
             res = stream.next() => {
@@ -6766,6 +6843,10 @@ async fn start_ipc(
                     }
                     Ok(Some(data)) => {
                         match data {
+                            // The banner's heartbeat: it is alive and its window is running.
+                            ipc::Data::PemmaBeat => {
+                                last_beat = Instant::now();
+                            }
                             ipc::Data::ClickTime(_)=> {
                                 let ct = CLICK_TIME.load(Ordering::SeqCst);
                                 let data = ipc::Data::ClickTime(ct);
@@ -6799,6 +6880,9 @@ async fn start_ipc(
             res = rx_to_cm.recv() => {
                 match res {
                     Some(data) => {
+                        if matches!(data, Data::Login { .. }) {
+                            *last_login = Some(data.clone());
+                        }
                         if let Data::FS(ipc::FS::WriteBlock{id,
                             file_num,
                             data,
@@ -6813,6 +6897,10 @@ async fn start_ipc(
                         bail!("expected");
                     }
                 }
+            }
+            // The banner has been silent too long: it was suspended, or its window hung.
+            _ = sleep_until(last_beat + Duration::from_secs(BANNER_SILENCE_SECS)) => {
+                return Err(anyhow!("the banner stopped responding"));
             }
         }
     }

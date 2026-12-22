@@ -1,3 +1,4 @@
+import 'package:flutter_hbb/pemma/pemma_logic.dart';
 import 'dart:convert';
 import 'dart:async';
 
@@ -815,7 +816,7 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
         return const Offstage();
       }
     }));
-    if (!isWebDesktop) {
+    if (!isWebDesktop && !kPemmaViewerMode) {
       toolbarItems.add(_MobileActionMenu(ffi: widget.ffi));
     }
 
@@ -851,11 +852,19 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
             'Y') {
       toolbarItems.add(_KeyboardMenu(id: widget.id, ffi: widget.ffi));
     }
-    toolbarItems.add(_ChatMenu(id: widget.id, ffi: widget.ffi));
-    if (!isWeb) {
-      toolbarItems.add(_VoiceCallMenu(id: widget.id, ffi: widget.ffi));
+    // Pemma Support: the clipboard is off in a viewer until the staff member shares it, here.
+    if (kPemmaViewerMode) {
+      toolbarItems.add(_PemmaClipboardMenu(id: widget.id));
     }
-    if (!isWeb) toolbarItems.add(_RecordMenu());
+    // Pemma Support: a viewer has no chat, voice call or recording; what is left is view and
+    // control, clipboard, file transfer, terminal, disconnect and the display settings.
+    if (!kPemmaViewerMode) {
+      toolbarItems.add(_ChatMenu(id: widget.id, ffi: widget.ffi));
+      if (!isWeb) {
+        toolbarItems.add(_VoiceCallMenu(id: widget.id, ffi: widget.ffi));
+      }
+      if (!isWeb) toolbarItems.add(_RecordMenu());
+    }
     toolbarItems.add(_CloseMenu(id: widget.id, ffi: widget.ffi));
     final toolbarBorderRadius = BorderRadius.all(Radius.circular(4.0));
     // innerAxis: how the toolbar icons themselves flow.
@@ -3001,6 +3010,65 @@ class _RecordMenu extends StatelessWidget {
       hoverColor: recordingModel.start
           ? _ToolbarTheme.hoverRedColor
           : _ToolbarTheme.hoverBlueColor,
+    );
+  }
+}
+
+/// "Share clipboard" (Pemma Support's viewer): off at the start of every session; on, text copied
+/// here goes to this session's PC and text copied there is put here, and it says so. Files never go
+/// through the clipboard (the file transfer window is for that).
+class _PemmaClipboardMenu extends StatefulWidget {
+  final String id;
+  const _PemmaClipboardMenu({Key? key, required this.id}) : super(key: key);
+
+  @override
+  State<_PemmaClipboardMenu> createState() => _PemmaClipboardMenuState();
+}
+
+class _PemmaClipboardMenuState extends State<_PemmaClipboardMenu> {
+  bool _on = false;
+  Timer? _sync;
+
+  @override
+  void initState() {
+    super.initState();
+    _on = bind.pemmaViewerClipboard(id: widget.id);
+    // The state is the session's, kept in the program: another window of the same session may have
+    // changed it, so it is read again.
+    _sync = Timer.periodic(const Duration(seconds: 1), (_) {
+      final now = bind.pemmaViewerClipboard(id: widget.id);
+      if (mounted && now != _on) setState(() => _on = now);
+    });
+  }
+
+  @override
+  void dispose() {
+    _sync?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final color = _on ? _ToolbarTheme.redColor : _ToolbarTheme.blueColor;
+    return _IconMenuButton(
+      icon: Row(mainAxisSize: MainAxisSize.min, children: [
+        Icon(_on ? Icons.content_paste_go : Icons.content_paste_off, color: Colors.white, size: 20),
+        if (_on)
+          const Padding(
+            padding: EdgeInsets.only(left: 4),
+            child: Text('Clipboard shared',
+                style: TextStyle(color: Colors.white, fontSize: 12)),
+          ),
+      ]),
+      width: _on ? 140 : null,
+      tooltip: _on
+          ? 'The clipboard is shared with this PC, both ways. Click to stop sharing.'
+          : 'Share the clipboard with this PC (off). Text only, both ways, until you stop or the session ends.',
+      onPressed: () {
+        setState(() => _on = bind.pemmaViewerSetClipboard(id: widget.id, on: !_on));
+      },
+      color: color,
+      hoverColor: _on ? _ToolbarTheme.hoverRedColor : _ToolbarTheme.hoverBlueColor,
     );
   }
 }

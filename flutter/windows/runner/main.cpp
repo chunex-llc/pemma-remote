@@ -118,9 +118,14 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
     }
   }
 
+  // The viewer (a Remote link) is a program of its own, one for each link: it never hands its
+  // command line to a window that is already open.
+  const bool is_view_page =
+      !command_line_arguments.empty() && command_line_arguments.front() == "--view";
+
   // Uri links dispatch
   HWND hwnd = ::FindWindowW(getWindowClassName(), app_name.c_str());
-  if (hwnd != NULL && !is_about_page) {
+  if (hwnd != NULL && !is_about_page && !is_view_page) {
     // Allow multiple flutter instances when being executed by parameters
     // contained in whitelists.
     bool allow_multiple_instances = false;
@@ -201,6 +206,8 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
     window_title = app_name + L" - Connection Manager";
   } else if (is_about_page) {
     window_title = app_name + L" - About";
+  } else if (is_view_page) {
+    window_title = app_name + L" - Remote";
   } else if (is_install_page) {
     window_title = app_name + L" - Install";
   } else {

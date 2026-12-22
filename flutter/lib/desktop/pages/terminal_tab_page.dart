@@ -1,3 +1,4 @@
+import 'package:flutter_hbb/pemma/pemma_logic.dart';
 import 'dart:async';
 import 'dart:convert';
 
@@ -39,12 +40,16 @@ class TerminalTabPage extends StatefulWidget {
 
 class _TerminalTabPageState extends State<TerminalTabPage> {
   DesktopTabController get tabController => Get.find<DesktopTabController>();
+  // Pemma Support: in the viewer nothing is configured, asked or saved (see
+  // `terminal_viewer_permission.dart`).
   bool get _canConfigureTerminalClipboardPermission =>
+      !kPemmaViewerMode &&
       canConfigureTerminalClipboardPermission(
         settingsDisabled: bind.isDisableSettings(),
         optionFixed: isOptionFixed(kOptionAllowTerminalClipboardWrite),
       );
   bool get _canHandleTerminalClipboardWriteRequest =>
+      !kPemmaViewerMode &&
       canHandleTerminalClipboardWriteRequest(
         localOption: bind.mainGetLocalOption(
           key: kOptionAllowTerminalClipboardWrite,

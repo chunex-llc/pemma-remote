@@ -7,8 +7,9 @@
 
 /// The commands (the first argument) the program acts on. `--service` and `--server` are the
 /// service and the host it launches, `--cm` the banner, `--tray` the tray, `--about` the About
-/// window; the rest are upstream's own helpers that the host starts for a session. No argument is
-/// the small window.
+/// window; `--terminal-helper` and `--check-hwcodec-config` are helpers the host starts for a
+/// session. `--view`, `--register-viewer` and `--unregister-viewer` are the staff viewer. No
+/// argument is the small window.
 const COMMANDS: &[&str] = &[
     "--version",
     "--build-date",
@@ -17,35 +18,55 @@ const COMMANDS: &[&str] = &[
     "--cm",
     "--service",
     "--server",
-    "--whiteboard",
     "--terminal-helper",
     "--check-hwcodec-config",
-    "--pemma-service",
+    "--view",
+    "--register-viewer",
+    "--unregister-viewer",
 ];
 
 /// Whether the program acts on this command line. A first argument that starts with `--` or is
-/// `-gtk-sudo` must be one of [`COMMANDS`]: that refuses upstream's installer, updater, quick
+/// `-gtk-sudo` must be one of [`COMMANDS`] (or of `extra`, which a build may add, such as the
+/// development service of a test build): that refuses upstream's installer, updater, quick
 /// support, portable service, viewer windows (`--connect`...), `--elevate`, `--run-as-system`,
 /// `--quick_support`, `--install` and the rest. Anything else (what an operating system may pass
 /// to an application it launches) leaves the small window.
-pub fn arguments_allowed(args: &[String]) -> bool {
+pub fn arguments_allowed_with(args: &[String], extra: &[&str]) -> bool {
     match args.first().map(String::as_str) {
         None => true,
-        Some(first) if first.starts_with("--") || first == "-gtk-sudo" => COMMANDS.contains(&first),
+        Some(first) if first.starts_with("--") || first == "-gtk-sudo" => {
+            COMMANDS.contains(&first) || extra.contains(&first)
+        }
         Some(_) => true,
     }
 }
 
-/// Whether this command line makes the program show a window: the small window, About, or the
-/// banner. No process running as SYSTEM may ever show one.
+/// [`arguments_allowed_with`] with nothing extra.
+pub fn arguments_allowed(args: &[String]) -> bool {
+    arguments_allowed_with(args, &[])
+}
+
+/// Whether this command line makes the program show a window: the small window, About, the tray
+/// icon, the banner or the viewer. No process running as SYSTEM may ever show one.
 pub fn shows_a_window(args: &[String]) -> bool {
     match args.first().map(String::as_str) {
         None => true,
-        Some("--about") | Some("--cm") => true,
+        Some("--about") | Some("--cm") | Some("--tray") | Some("--view") => true,
         Some(first) => !first.starts_with("--") && first != "-gtk-sudo",
     }
 }
 
+/// Whether this command line is the staff viewer opening a link. It is never run by SYSTEM or by
+/// an elevated process: the viewer holds a key that must not be in a privileged process's hands,
+/// and what it shows is a stranger's screen.
+pub fn is_viewer_launch(args: &[String]) -> bool {
+    args.first().map(String::as_str) == Some("--view")
+}
+
+/// Whether a viewer launch may go ahead in a process with these rights.
+pub fn viewer_may_run(is_system: bool, is_elevated: bool) -> bool {
+    !is_system && !is_elevated
+}
 
 #[cfg(test)]
 mod tests {
@@ -65,7 +86,9 @@ mod tests {
             &["--cm"],
             &["--service"],
             &["--server"],
-            &["--whiteboard"],
+            &["--view", "pemma-remote://view?v=1"],
+            &["--register-viewer"],
+            &["--unregister-viewer"],
             &["--terminal-helper", "a", "b", "24", "80", "1"],
             // What an operating system may pass to an application it launches.
             &["-psn_0_12345"],
@@ -104,6 +127,8 @@ mod tests {
             "--option",
             "--assign",
             "--deploy",
+            "--whiteboard",
+            "--pemma-service",
             "--connect",
             "--play",
             "--file-transfer",
@@ -125,8 +150,28 @@ mod tests {
         assert!(shows_a_window(&argv(&[])));
         assert!(shows_a_window(&argv(&["--about"])));
         assert!(shows_a_window(&argv(&["--cm"])));
-        for none in ["--service", "--server", "--tray", "--version", "--whiteboard"] {
+        for none in ["--service", "--server", "--version", "--register-viewer", "--unregister-viewer"] {
             assert!(!shows_a_window(&argv(&[none])), "{}", none);
         }
+        // The tray icon and the viewer are windows a SYSTEM process must not show either.
+        assert!(shows_a_window(&argv(&["--tray"])));
+        assert!(shows_a_window(&argv(&["--view", "x"])));
+    }
+
+    #[test]
+    fn only_a_plain_process_may_run_the_viewer() {
+        assert!(is_viewer_launch(&argv(&["--view", "x"])));
+        assert!(!is_viewer_launch(&argv(&["--about"])));
+        assert!(viewer_may_run(false, false));
+        assert!(!viewer_may_run(true, false));
+        assert!(!viewer_may_run(false, true));
+        assert!(!viewer_may_run(true, true));
+    }
+
+    #[test]
+    fn a_build_may_add_a_command_the_list_does_not_have() {
+        assert!(!arguments_allowed(&argv(&["--pemma-service"])));
+        assert!(arguments_allowed_with(&argv(&["--pemma-service"]), &["--pemma-service"]));
+        assert!(!arguments_allowed_with(&argv(&["--install"]), &["--pemma-service"]));
     }
 }

@@ -140,6 +140,14 @@ pub extern "C" fn rustdesk_core_main() -> bool {
     false
 }
 
+/// Whether this process is a staff viewer (Pemma Support). The windows the viewer makes are in the
+/// same process, so they ask this directly, before anything else is set up.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[no_mangle]
+pub extern "C" fn pemma_viewer_mode() -> bool {
+    crate::pemma_viewer::is_viewer_mode()
+}
+
 #[cfg(target_os = "macos")]
 #[no_mangle]
 pub extern "C" fn handle_applicationShouldOpenUntitledFile() {
@@ -957,6 +965,10 @@ impl InvokeUiSession for FlutterHandler {
     }
 
     fn set_multiple_windows_session(&self, sessions: Vec<WindowsSession>) {
+        // Pemma Support: a host does not get to put a choice in front of the staff member.
+        if crate::pemma_viewer::is_viewer_mode() {
+            return;
+        }
         let mut msg_vec = Vec::new();
         let mut sessions = sessions;
         for d in sessions.drain(..) {
@@ -1007,6 +1019,8 @@ impl InvokeUiSession for FlutterHandler {
             return;
         }
         let has_retry = if retry { "true" } else { "" };
+        // Pemma Support: a host can write the text of a message box, never a link in it.
+        let link = if crate::pemma_viewer::is_viewer_mode() { "" } else { link };
         self.push_event(
             "msgbox",
             &[

@@ -14,6 +14,7 @@ import '../common.dart';
 import '../models/platform_model.dart';
 import '../models/server_model.dart';
 import 'pemma_logic.dart';
+import 'pemma_viewer.dart';
 import 'pemma_views.dart';
 
 const Size kPemmaHomeWindowSize = Size(440, 360);
@@ -24,6 +25,9 @@ Future<void> runPemmaHome({bool showAbout = false}) async {
   // About is a window of its own (a second program start with `--about`), so the tray can open it
   // whether or not the small window is open. Its title is what the program's start-up looks for.
   final title = pemmaWindowTitle(showAbout);
+  // A Remote link that arrives while this window is open opens the viewer (on a staff Mac); it is
+  // not ignored. (A salon's Mac refuses it, and says so.)
+  if (isMacOS) listenForPemmaViewerLinks();
   runApp(MaterialApp(
     title: kPemmaProductName,
     debugShowCheckedModeBanner: false,
@@ -144,6 +148,9 @@ class _PemmaBannerPageState extends State<PemmaBannerPage> with WindowListener {
     if (_keeping) return;
     _keeping = true;
     try {
+      // Tell the banner process the window is running: it vouches for the window to the host, and
+      // the host ends the session if the banner goes quiet.
+      bind.pemmaBannerBeat();
       if (!await windowManager.isVisible()) await windowManager.show();
       if (await windowManager.isMinimized()) await windowManager.restore();
       final bounds = await windowManager.getBounds();

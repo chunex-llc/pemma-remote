@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/desktop/pages/file_manager_tab_page.dart';
+import 'package:flutter_hbb/pemma/pemma_viewer.dart';
 import 'package:provider/provider.dart';
 
 /// multi-tab file transfer remote screen
@@ -21,8 +22,11 @@ class DesktopFileTransferScreen extends StatelessWidget {
       ],
       child: Scaffold(
         backgroundColor: isLinux ? Colors.transparent : null,
-        body: FileManagerTabPage(
-          params: params,
+        body: PemmaViewerGuard(
+          id: params['id'] as String?,
+          child: FileManagerTabPage(
+            params: params,
+          ),
         ),
       ),
     );

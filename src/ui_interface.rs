@@ -306,7 +306,9 @@ pub fn peer_has_password(id: String) -> bool {
 pub fn forget_password(id: String) {
     let mut c = PeerConfig::load(&id);
     c.password.clear();
-    c.store(&id);
+    if crate::pemma_viewer::writes_records() {
+        c.store(&id);
+    }
 }
 
 #[inline]
@@ -331,7 +333,9 @@ pub fn set_peer_flutter_option(id: String, name: String, value: String) {
     } else {
         c.ui_flutter.insert(name, value);
     }
-    c.store(&id);
+    if crate::pemma_viewer::writes_records() {
+        c.store(&id);
+    }
 }
 
 #[inline]
@@ -342,7 +346,9 @@ pub fn set_peer_option(id: String, name: String, value: String) {
     } else {
         c.options.insert(name, value);
     }
-    c.store(&id);
+    if crate::pemma_viewer::writes_records() {
+        c.store(&id);
+    }
 }
 
 #[inline]
